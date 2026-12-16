@@ -1,5 +1,5 @@
 import queue
-from multiprocessing import Process, Queue
+from multiprocessing import Event, Process, Queue
 import socket
 import ssl
 import tempfile
@@ -7,7 +7,7 @@ import traceback
 
 
 def _start_tcp_server(port, server_queue: Queue, peer_queue: Queue, ipv6, verbose,
-                      tls_cert=None, tls_key=None, tls_alpn=None):
+                      tls_cert=None, tls_key=None, tls_alpn=None, listening=None):
     sock = socket.socket(
         socket.AF_INET6 if ipv6 else socket.AF_INET, socket.SOCK_STREAM
     )
@@ -31,6 +31,8 @@ def _start_tcp_server(port, server_queue: Queue, peer_queue: Queue, ipv6, verbos
             cert_path, key_path = cert_file.name, key_file.name
         tls_context.load_cert_chain(cert_path, key_path)
 
+    if listening is not None:
+        listening.set()
     while True:
         connection, address = sock.accept()
         # What the *service* saw the connection come from. Reported across the process
@@ -88,14 +90,29 @@ class TcpServer:
         self._regen_process()
 
     def _regen_process(self):
+        self._listening = Event()
         self.server = Process(
             target=_start_tcp_server,
             args=[self.port, self._server_data_queue, self._peer_queue, self.ipv6,
-                  self.verbose, self.tls_cert, self.tls_key, self.tls_alpn],
+                  self.verbose, self.tls_cert, self.tls_key, self.tls_alpn,
+                  self._listening],
         )
 
-    def start(self):
+    def start(self, timeout: float = 10):
+        """Start the stand-in and return once it is listening.
+
+        It runs in a process of its own, and on Python 3.14 a child process is started
+        through a forkserver, which takes long enough that a client dialling straight
+        after `start()` was refused — read as firegex failing, before firegex was even
+        in the path.
+        """
         self.server.start()
+        if not self._listening.wait(timeout):
+            alive = self.server.is_alive()
+            self.stop()
+            raise RuntimeError(
+                f"the stand-in on port {self.port} did not start listening within "
+                f"{timeout}s" + ("" if alive else " (its process exited)"))
 
     def stop(self):
         if self.server and self.server.is_alive():
