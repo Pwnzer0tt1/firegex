@@ -16,49 +16,12 @@ import time
 
 import pytest
 
-from integration.conftest import add_regex_filter, start_and_settle
+from integration.conftest import (CLIENT_IP, HOST_IP, HOST_SIDE, POOR_LINK, add_python_filter,
+                                  add_regex_filter, start_and_settle, transfers)
 from helpers.host import as_root
 from helpers.net import free_port
 
 pytestmark = [pytest.mark.instance, pytest.mark.root]
-
-NETNS = "fgextest"
-HOST_SIDE, CLIENT_SIDE = "fgxt0", "fgxt1"
-HOST_IP, CLIENT_IP = "10.199.77.1", "10.199.77.2"
-
-
-def _take_down() -> None:
-    as_root("ip", "netns", "del", NETNS)
-    as_root("ip", "link", "del", HOST_SIDE)
-
-
-@pytest.fixture
-def elsewhere(datapath_in_our_path):
-    """Run a snippet of Python on a client that is not this host, and read what it printed."""
-    if not datapath_in_our_path:
-        pytest.skip("firegex's datapath is not in front of this host")
-    _take_down()
-    for step in (
-        ("ip", "netns", "add", NETNS),
-        ("ip", "link", "add", HOST_SIDE, "type", "veth", "peer", "name", CLIENT_SIDE),
-        ("ip", "link", "set", CLIENT_SIDE, "netns", NETNS),
-        ("ip", "addr", "add", f"{HOST_IP}/24", "dev", HOST_SIDE),
-        ("ip", "link", "set", HOST_SIDE, "up"),
-        ("ip", "netns", "exec", NETNS, "ip", "addr", "add", f"{CLIENT_IP}/24",
-         "dev", CLIENT_SIDE),
-        ("ip", "netns", "exec", NETNS, "ip", "link", "set", CLIENT_SIDE, "up"),
-        ("ip", "netns", "exec", NETNS, "ip", "link", "set", "lo", "up"),
-    ):
-        if as_root(*step) is None:
-            _take_down()
-            pytest.skip("cannot stage a second host here: no root, or no network namespaces")
-
-    def run(code: str) -> str:
-        return (as_root("ip", "netns", "exec", NETNS, "python3", "-c", code) or "").strip()
-
-    yield run
-    _take_down()
-
 
 SERVICE_NETNS = "fgextest-svc"
 SERVICE_HOST_SIDE, SERVICE_SIDE = "fgxs0", "fgxs1"
@@ -73,6 +36,9 @@ def tcp():
     s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     s.bind(("0.0.0.0", 8080)); s.listen(64)
     def serve(c, peer):
+        # Nagle would hold an answer back until the one before it has arrived, and nothing
+        # would ever be out of order.
+        c.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         with c:
             while True:
                 d = c.recv(4096)
@@ -256,6 +222,61 @@ def test_a_service_behind_a_container_runtimes_rewrite_is_protected_from_anywher
         assert ask("WHO") == repr(client_ip.encode()), \
             f"the service did not see the address of a client on {where}"
         assert ask("x BLOCKME") in refused, f"a blocked payload from {where} reached the service"
+
+
+#: Connections asking a service for the pattern in two pieces; prints how many got it.
+IN_TWO_PIECES = """
+import socket, threading, time
+through = []
+def ask():
+    got = b""
+    try:
+        with socket.create_connection(({host!r}, {port}), timeout=5) as s:
+            s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            s.sendall(b"NEE"); time.sleep(0.003); s.sendall(b"DLE")
+            {then}
+            while len(got) < 6 and (data := s.recv(64)): got += data
+    except OSError: pass
+    if got == b"NEEDLE": through.append(got)
+threads = [threading.Thread(target=ask) for _ in range(40)]
+for t in threads: t.start()
+for t in threads: t.join()
+print(len(through))
+"""
+
+READS_ANSWERS = """from firegex.pyfilters import pyfilter, ACCEPT, REJECT
+from firegex.pyfilters.models import TCPOutputStream
+
+
+@pyfilter
+def refuse_needle(answer: TCPOutputStream):
+    return REJECT if b"NEEDLE" in answer.data else ACCEPT
+"""
+
+
+@pytest.mark.parametrize("code", [None, READS_ANSWERS], ids=["regex", "python"])
+def test_answers_are_read_in_order_from_a_service_behind_a_poor_link(
+        api, service, elsewhere, container, code):
+    """The service on another machine: what it sends is lost, late and repeated *before* it
+    gets here, and an answer read as it came was read with its pieces in the wrong places."""
+    if transfers(elsewhere, container, 1) != 1:
+        pytest.skip("the stand-in container is not reachable even without firegex")
+    if as_root("ip", "netns", "exec", SERVICE_NETNS, "tc", "qdisc", "add", "dev", SERVICE_SIDE,
+               "root", *POOR_LINK) is None:
+        pytest.skip("cannot make a link lose packets here: no tc, or no netem")
+
+    service_id = service(f"poor-answers-{container}", HOST_IP, container, "nfqueue")
+    if code is None:
+        # Towards the client only: the request says the same.
+        add_regex_filter(api, service_id, "NEEDLE", mode="S")
+    else:
+        add_python_filter(api, service_id, code)
+    start_and_settle(api, service_id)
+    assert transfers(elsewhere, container, 8) == 8
+    # With nothing more to ask, the service's end of the connection can overtake its answer.
+    for then in ("pass", "s.shutdown(socket.SHUT_WR)"):
+        asked = IN_TWO_PIECES.format(host=HOST_IP, port=container, then=then)
+        assert elsewhere(asked) == "0", then
 
 
 def _echo_on(host: str, udp: bool) -> int:

@@ -1,13 +1,15 @@
 #ifndef NETFILTER_CLASS_CPP
 #define NETFILTER_CLASS_CPP
 
+#include "connection.cpp"
 #include "nfqueue.cpp"
 #include "../utils.cpp"
-#include <tins/tcp_ip/stream_follower.h>
+#include <algorithm>
 #include <iostream>
 #include <map>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 #include <stdexcept>
@@ -16,15 +18,12 @@
 namespace Firegex {
 namespace NfQueue {
 
-using Tins::TCPIP::Stream;
-using Tins::TCPIP::StreamFollower;
-
 /*  One thread filtering the connections hashed to it.
 
-    Everything about being on this layer is here — following a TCP stream, and what
-    becomes of a connection once it is refused — and what is left to a filter is to judge:
-    `filter_tcp` and `filter_udp` look at data and may `refuse`, and a packet nobody has
-    decided about by the time they return is accepted. */
+    Everything about being on this layer is here — following a TCP connection, and what
+    becomes of it once it is refused — and what is left to a filter is to judge: `filter_tcp`
+    and `filter_udp` look at data and may `refuse`, and a packet nobody has decided about by
+    the time they return is accepted. */
 class Worker {
 public:
     virtual ~Worker() = default;
@@ -41,41 +40,37 @@ protected:
     PktRequest* pkt = nullptr;
 
     virtual void before_loop() {}
-    virtual void filter_tcp(Stream& stream, const std::string& data) = 0;
+    // `joined_late`: the connection had already started when it was first seen.
+    virtual void filter_tcp(std::string_view data, bool joined_late) = 0;
     virtual void filter_udp(const std::string& data) = 0;
     // The connection is over, or refused: nothing will be asked about it again.
     virtual void forget(const stream_id& sid) = 0;
 
-    // Stop asking about a connection, which goes on unfiltered.
-    static void ignore(Stream& stream) {
-        stream.ignore_client_data();
-        stream.ignore_server_data();
-    }
-
     // Refuse the packet and the connection it belongs to, `silently` or by closing it.
-    void refuse(Stream& stream, bool silently = false) {
-        refused.insert_or_assign(pkt->sid, Refusal{silently, pkt->is_input});
-        ignore(stream);
-        forget(pkt->sid);
-        if (silently) pkt->drop();
-        else pkt->reject();
+    void refuse(bool silently = false) {
+        end(Refusal{silently, pkt->is_input});
+        if (silently) return pkt->drop();
+        // A reset counts only at the very next byte expected.
+        pkt->tcp->seq(unread_from);
+        connection->reset = pkt->is_input && connection->requests.waits_for(unread_from);
+        pkt->reject();
     }
 
 private:
-    struct Refusal {
-        bool silently;
-        // Which way the refused data was going.
-        bool from_client;
-    };
+    std::map<stream_id, Connection> connections;
+    // The one `pkt` belongs to, and where in it what the filter was given begins.
+    Connection* connection = nullptr;
+    uint32_t unread_from = 0;
+    int64_t last_sweep = 0;
 
-    StreamFollower follower;
-
-    /*  The connections already refused, until they are over. What was refused is sent
-        *again* — nobody acknowledged it — and the follower says nothing about bytes it has
-        already read, so the retransmission was accepted: a request a filter had dropped
-        reached the service a fifth of a second later, and an answer reached any client
-        that ignores a reset. */
-    std::map<stream_id, Refusal> refused;
+    /*  What was refused is sent *again* — nobody acknowledged it — so the refusal is kept
+        for as long as the connection is. */
+    void end(const Refusal& refusal) {
+        connection->refusal = refusal;
+        connection->requests.clear();
+        connection->answers.clear();
+        forget(pkt->sid);
+    }
 
     /*  One more packet of a refused connection. The end the refused data was going to was
         reset with it and has forgotten the connection, so what follows from the same side
@@ -87,85 +82,109 @@ private:
         else pkt->reject();
     }
 
-    /*  Skip what the kernel let past without asking, as it does with fail-open on and the
-        queue full. A receiver acknowledges only what it has all of, so one acknowledging
-        bytes the follower is still waiting for has had them from somewhere else — and the
-        follower would wait for ever, putting aside unread everything that came after. What
-        was sent before the acknowledgement came back has gone past too. */
-    template <typename IP>
-    void skip_what_went_past(const IP& ip) {
-        if (!pkt->tcp->get_flag(Tins::TCP::ACK)) return;
-        try {
-            Stream& stream = follower.find_stream(
-                ip.src_addr(), pkt->tcp->sport(), ip.dst_addr(), pkt->tcp->dport());
-            // The stream is found from either end; the flow acknowledged is the one
-            // headed for whoever is acknowledging.
-            auto& flow = stream.client_flow().packet_belongs(ip)
-                ? stream.server_flow() : stream.client_flow();
-            const uint32_t ack = pkt->tcp->ack_seq();
-            // Skipping to a sequence number forgets what was put aside from there on, which
-            // is exactly what comes next.
-            auto next = flow.buffered_payload().extract(ack);
-            flow.advance_sequence(ack);
-            if (next) flow.buffered_payload().insert(std::move(next));
-        } catch (const Tins::stream_not_found&) {}
+    void drop_connection() {
+        connections.erase(pkt->sid);
+        forget(pkt->sid);
     }
 
-    void on_new_stream(Stream& stream) {
-        stream.auto_cleanup_payloads(true);
-        if (stream.is_partial_stream()) {
-            stream.enable_recovery_mode(10 * 1024);
+    /*  A connection is where the service's SYN-ACK says it is. The client's SYN proves
+        nothing: the service may never see it, and one the filter believed put it in a
+        connection that did not exist while the real one went by. */
+    void handle_syn() {
+        const Tins::TCP& tcp = *pkt->tcp;
+        if (pkt->is_input) {
+            // Data in a SYN (TCP Fast Open) is sent again if it is not acknowledged.
+            if (tcp.inner_pdu()) pkt->strip();
+            return;
         }
-        stream.client_data_callback([this](Stream& s) { on_data(s, s.client_payload()); });
-        stream.server_data_callback([this](Stream& s) { on_data(s, s.server_payload()); });
-        stream.stream_closed_callback([this](Stream& s) { on_stream_over(s); });
+        if (!tcp.get_flag(Tins::TCP::ACK)) return drop_connection();
+        const uint32_t ack = tcp.ack_seq(), seq = tcp.seq() + 1;
+        Connection& opened = connections[pkt->sid];
+        if (!opened.opened_by(ack, seq)) {
+            forget(pkt->sid);
+            const auto* scale = tcp.search_option(Tins::TCP::WSCALE);
+            opened = Connection(ack, seq, tcp.window(), scale ? std::min<uint8_t>(scale->to<uint8_t>(), 14) : 0);
+        }
+        opened.last_seen = steady_seconds();
     }
 
-    void on_data(Stream& stream, const Stream::payload_type& data) {
-        filter_tcp(stream, std::string(data.begin(), data.end()));
+    void handle_reset() {
+        if (!pkt->is_input) return drop_connection();
+        const uint32_t seq = pkt->tcp->seq();
+        const auto found = connections.find(pkt->sid);
+        if (found == connections.end() || !found->second.requests.ends_at(seq)) return;
+        // The service may not take it for one, and would not say. The client has hung up
+        // either way: what comes after is not delivered.
+        connection = &found->second;
+        connection->last_seen = steady_seconds();
+        connection->reset = connection->requests.waits_for(seq) && !connection->requests.in_flight();
+        if (!connection->refusal) end(Refusal{false, true});
+        pkt->reject();
     }
 
-    void on_stream_over(Stream& stream) {
-        const stream_id sid = stream_id::make_identifier(stream);
-        refused.erase(sid);
-        forget(sid);
+    void handle_tcp() {
+        const Tins::TCP& tcp = *pkt->tcp;
+        if (tcp.get_flag(Tins::TCP::RST)) return handle_reset();
+        if (tcp.get_flag(Tins::TCP::SYN)) return handle_syn();
+        // Whoever gets anything else that acknowledges nothing throws it away in silence.
+        if (!tcp.get_flag(Tins::TCP::ACK)) return pkt->drop();
+
+        std::string data = pkt->data();
+        auto found = connections.find(pkt->sid);
+        if (found == connections.end()) {
+            if (data.empty()) return;
+            // Open before the service was protected, or before its chain was rebuilt — which
+            // adding a filter does — or quiet for longer than one is remembered.
+            found = connections.try_emplace(pkt->sid).first;
+        }
+        connection = &found->second;
+        connection->last_seen = steady_seconds();
+        if (!pkt->is_input) connection->reset = false;
+        if (!pkt->is_input || !connection->joined_late) connection->established = true;
+        if (connection->refusal) return refuse_again(*connection->refusal);
+
+        const uint32_t seq = tcp.seq();
+        const bool last = tcp.get_flag(Tins::TCP::FIN);
+        Flow& flow = pkt->is_input ? connection->requests : connection->answers;
+        if (pkt->is_input) {
+            pkt->in_band();
+            connection->answers.acknowledged(tcp.ack_seq(), Flow::ANY_WINDOW, false);
+        } else {
+            connection->requests.acknowledged(tcp.ack_seq(), connection->window(tcp.window()), true);
+        }
+        std::string unread;
+        if (!flow.read(seq, std::move(data), last, unread, unread_from)) {
+            pkt->tcp->seq(flow.behind(seq));
+            return pkt->strip();
+        }
+        if (!unread.empty()) filter_tcp(unread, connection->joined_late);
+        if (connection->over()) forget(pkt->sid);
+    }
+
+    void sweep() {
+        const int64_t now = steady_seconds();
+        if (now - last_sweep < 10) return;
+        last_sweep = now;
+        std::erase_if(connections, [&](const auto& entry) {
+            if (!entry.second.expired(now)) return false;
+            forget(entry.first);
+            return true;
+        });
     }
 
     void handle_packet() {
-        if (pkt->udp) {
-            filter_udp(pkt->data());
-        } else if (!pkt->tcp) {
-            throw std::invalid_argument("Only TCP and UDP are supported");
-        } else if (pkt->is_ipv6) {
-            skip_what_went_past(*pkt->ipv6);
-            follower.process_packet(*pkt->ipv6);
-        } else {
-            skip_what_went_past(*pkt->ipv4);
-            follower.process_packet(*pkt->ipv4);
-        }
-        if (pkt->get_action() != FilterAction::NOACTION) return;
-        const auto refusal = refused.find(pkt->sid);
-        if (refusal == refused.end()) pkt->accept();
-        else refuse_again(refusal->second);
+        if (pkt->udp) filter_udp(pkt->data());
+        else if (pkt->tcp) handle_tcp();
+        else throw std::invalid_argument("Only TCP and UDP are supported");
     }
 
     void loop() {
         before_loop();
-        // Streams whose start this process did not see are followed from the packet it
-        // does see. They are otherwise not followed at all, and a packet of one was simply
-        // accepted: every connection open before the service started, or before its chain
-        // was rebuilt — which adding a filter does — and every one quiet for longer than
-        // the follower keeps a stream, carried whatever it said afterwards. A persistent
-        // connection was a way past any filter added after it opened. Recovery mode is
-        // switched on for them in `on_new_stream`.
-        follower.follow_partial_streams(true);
-        follower.new_stream_callback([this](Stream& s) { on_new_stream(s); });
-        follower.stream_termination_callback(
-            [this](Stream& s, StreamFollower::TerminationReason) { on_stream_over(s); });
         for(;;) {
             const std::unique_ptr<PktRequest> next(queue.take());
             pkt = next.get();
             try {
+                sweep();
                 handle_packet();
             } catch (const std::exception& e) {
                 std::cerr << "[error] Exception handling packet: " << e.what() << std::endl;

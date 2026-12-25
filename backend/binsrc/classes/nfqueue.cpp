@@ -50,6 +50,7 @@ class PktRequest {
 	string packet;
 	unique_ptr<Tins::PDU> ip;
 	size_t header_size = 0;
+	bool rewritten = false;
 
 	public:
 	const bool is_ipv6;
@@ -89,6 +90,34 @@ class PktRequest {
 		return packet.substr(header_size);
 	}
 
+	// Whether the checksum of what it carries is wrong, which its receiver would throw it
+	// away for.
+	bool corrupted(){
+		if (udp && !is_ipv6 && udp->checksum() == 0) return false; // none was sent
+		uint64_t sum = tcp ? IPPROTO_TCP : IPPROTO_UDP;
+		const auto add = [&](const uint8_t* data, size_t size){
+			for (; size > 1; data += 2, size -= 2) sum += (data[0] << 8) | data[1];
+			if (size) sum += data[0] << 8;
+		};
+		const auto add_address = [&](const auto& address){
+			const vector<uint8_t> raw(address.begin(), address.end());
+			add(raw.data(), raw.size());
+		};
+		if (is_ipv6){
+			add_address(ipv6->src_addr());
+			add_address(ipv6->dst_addr());
+		}else{
+			for (const uint32_t address: {uint32_t(ipv4->src_addr()), uint32_t(ipv4->dst_addr())}){
+				add(reinterpret_cast<const uint8_t*>(&address), sizeof(address));
+			}
+		}
+		const size_t start = header_size - l4()->header_size(), size = packet.size() - start;
+		sum += size;
+		add(reinterpret_cast<const uint8_t*>(packet.data()) + start, size);
+		while (sum >> 16) sum = (sum & 0xffff) + (sum >> 16);
+		return sum != 0xffff;
+	}
+
 	// The metadata a filter is allowed to know about the layers below it. Read-only by
 	// construction: these are copies pulled out of the headers, and there is no way
 	// back from them to the bytes they came from.
@@ -113,7 +142,7 @@ class PktRequest {
 	}
 
 	void accept(){
-		decide(FilterAction::ACCEPT);
+		decide(rewritten ? FilterAction::MANGLE : FilterAction::ACCEPT);
 	}
 
 	void drop(){
@@ -121,16 +150,32 @@ class PktRequest {
 	}
 
 	// Close the connection at the end this packet is going to: it is delivered as a reset,
-	// without what it carried.
+	// without what it carried, nor anything that end might ignore it for.
 	void reject(){
 		tcp->set_flag(Tins::TCP::RST, 1);
+		while (!tcp->options().empty()){
+			tcp->remove_option(Tins::TCP::OptionTypes(tcp->options().front().option()));
+		}
+		if (is_ipv6) ipv6->hop_limit(64);
+		else ipv4->ttl(64);
 		strip();
 	}
 
-	// Deliver the segment without what it carried.
+	// Deliver the segment without what it carried, nor the end of the stream that came after.
 	void strip(){
 		delete tcp->release_inner_pdu();
+		tcp->flags(tcp->flags() & ~(Tins::TCP::FIN | Tins::TCP::PSH));
 		decide(FilterAction::MANGLE);
+	}
+
+	// A byte marked urgent is taken out of the stream by the receiver's kernel, and read as
+	// part of it by the filter: `NEE`, an urgent `x` and `DLE` were two different things.
+	// Unmarked, it is the same stream to both.
+	void in_band(){
+		if (!tcp->get_flag(Tins::TCP::URG)) return;
+		tcp->set_flag(Tins::TCP::URG, 0);
+		tcp->urg_ptr(0);
+		rewritten = true;
 	}
 
 	private:
@@ -368,9 +413,16 @@ class NfQueue {
 		    header, truncated tcp options or bogus ipv6 extension headers, and one
 		    crafted packet must not be a way of disabling the firewall. */
 		try {
-			handle(new PktRequest(
+			auto pkt = make_unique<PktRequest>(
 				(char *)mnl_attr_get_payload(attr[NFQA_PAYLOAD]), plen, nl, nfg, ph, is_input
-			));
+			);
+			/*  The kernel says when it has not looked at the checksum, and the receiver will:
+			    read, a packet it throws away stood in for the one it would get. When it is
+			    not filled in yet — anything sent on this host — it cannot be wrong either. */
+			const uint32_t info = attr[NFQA_SKB_INFO] ? ntohl(mnl_attr_get_u32(attr[NFQA_SKB_INFO])) : 0;
+			if ((info & NFQA_SKB_CSUM_NOTVERIFIED) && !(info & NFQA_SKB_GSO)
+				&& (pkt->tcp || pkt->udp) && pkt->corrupted()) return pkt->drop();
+			handle(pkt.release());
 		} catch (const std::exception& e) {
 			cannot_inspect(string("cannot parse the packet: ") + e.what());
 		} catch (...) {

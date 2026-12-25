@@ -13,8 +13,6 @@ using namespace std;
 namespace Firegex {
 namespace Regex {
 
-using Tins::TCPIP::Stream;
-
 class RegexNfQueue : public NfQueue::Worker {
 	shared_ptr<const RegexRules> rules;
 	matchers from_client, from_server;
@@ -52,12 +50,12 @@ class RegexNfQueue : public NfQueue::Worker {
 		return true;
 	}
 
-	void filter_tcp(Stream& stream, const string& data) override {
+	void filter_tcp(string_view data, bool) override {
 		if (matches([&](const regex_ruleset& ruleset, matchers& state, match_event_handler on_match, int* matched){
 			return hs_scan_stream(
 				state.stream(pkt->sid, ruleset), data.data(), data.size(), 0, state.scratch, on_match, matched
 			);
-		})) refuse(stream);
+		})) refuse();
 	}
 
 	void filter_udp(const string& data) override {

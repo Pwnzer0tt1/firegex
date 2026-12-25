@@ -8,7 +8,6 @@
 #include "settings.cpp"
 #include <Python.h>
 
-using Tins::TCPIP::Stream;
 using namespace std;
 
 namespace Firegex {
@@ -62,7 +61,7 @@ class PyProxyQueue: public NfQueue::Worker {
 
 	// What the filter says about `pkt`, reported to the backend unless it is to accept.
 	// `context` is the connection's, or nullptr if the filter's code would not run for it.
-	Verdict judge(pyfilter_ctx* context, const string& data){
+	Verdict judge(pyfilter_ctx* context, string_view data){
 		const Answer answer = context ? context->handle_packet(handler, *pkt, data) : Answer{};
 		switch (answer.verdict){
 			case Verdict::ACCEPT:
@@ -105,14 +104,14 @@ class PyProxyQueue: public NfQueue::Worker {
 		if (verdict == Verdict::DROP || verdict == Verdict::REJECT) pkt->drop();
 	}
 
-	void filter_tcp(Stream& stream, const string& data) override {
+	void filter_tcp(string_view data, bool joined_late) override {
 		follow_config();
 		if (code == nullptr) return;
 		pyfilter_ctx* context = sctx.find(pkt->sid);
-		if (context == nullptr) context = new_context(stream.is_partial_stream());
+		if (context == nullptr) context = new_context(joined_late);
 		const Verdict verdict = judge(context, data);
 		if (verdict == Verdict::DROP || verdict == Verdict::REJECT){
-			refuse(stream, verdict == Verdict::DROP);
+			refuse(verdict == Verdict::DROP);
 		}
 	}
 

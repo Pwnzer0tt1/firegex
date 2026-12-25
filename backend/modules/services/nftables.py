@@ -71,7 +71,7 @@ MAX_SEGMENT = 65400
 #: chains are, and neither does the container's answer: it arrives for a local socket
 #: and goes to `input`. These run after that rewrite on the way out and before it is
 #: undone on the way in (`srcnat`, 100), so both halves show the container's address and
-#: a stream follower sees one stream.
+#: the filters see one connection.
 LOCAL_QUEUE_PRIORITY = -90
 
 #: Where the proxy layer's redirect sits in the prerouting and output hooks.

@@ -13,6 +13,7 @@
 #include <stdexcept>
 #include <Python.h>
 #include "../classes/nfqueue.cpp"
+#include "../utils.cpp"
 
 using namespace std;
 
@@ -33,11 +34,6 @@ struct Answer {
 	// The function that decided, unless it accepted.
 	string decided_by;
 };
-
-inline int64_t steady_seconds(){
-	return std::chrono::duration_cast<std::chrono::seconds>(
-		std::chrono::steady_clock::now().time_since_epoch()).count();
-}
 
 // How long between two tracebacks out of this process, in seconds.
 //
@@ -145,7 +141,7 @@ class pyfilter_ctx {
 		}
 	}
 
-	Answer handle_packet(PyObject* handler, NfQueue::PktRequest& pkt, const string& data){
+	Answer handle_packet(PyObject* handler, NfQueue::PktRequest& pkt, string_view data){
 		PyObject * packet_info = PyDict_New();
 		// The application payload, and metadata about everything under it. No header
 		// bytes cross this boundary in either direction: a filter reads where the
@@ -154,11 +150,8 @@ class pyfilter_ctx {
 		try {
 			const string src_ip = pkt.src_ip(), dst_ip = pkt.dst_ip();
 			set_item(packet_info, "data", PyBytes_FromStringAndSize(data.data(), data.size()));
-			// The packet's own direction, from the mark the rules put on it, rather than
-			// which side of the stream the follower calls the client: on a stream followed
-			// from the middle that is whoever it happened to see first, and the service
-			// answering before the client speaks again made the filter read the answer as
-			// the request.
+			// From the mark the rules put on the packet: nothing in one from the middle of a
+			// connection says which end is the client.
 			set_item(packet_info, "is_input", PyBool_FromLong(pkt.is_input));
 			set_item(packet_info, "is_ipv6", PyBool_FromLong(pkt.is_ipv6));
 			set_item(packet_info, "is_tcp", PyBool_FromLong(pkt.tcp != nullptr));
@@ -229,7 +222,7 @@ class stream_ctx {
 	// The UDP flows holding a context, most recently used first, with when each was
 	// last seen — so the one to let go of, whether for being idle or to make room, is
 	// always at the back. TCP contexts are not in here and are never evicted: a TCP
-	// stream is released when libtins sees it close, and dropping its state while it
+	// stream is released when it is over (`Worker`), and dropping its state while it
 	// is still open would have its next packet parsed from a clean slate mid-message.
 	typedef list<pair<stream_id, int64_t>> recently_used;
 	recently_used udp_recent;

@@ -21,6 +21,7 @@ from dataclasses import dataclass
 import pytest
 
 from helpers.certs import rsa_cert
+from helpers.host import as_root
 from helpers.net import free_port, loopback
 from helpers.tcpserver import TcpServer
 from helpers.udpserver import UdpEcho
@@ -365,6 +366,77 @@ def protected(api, service, stand_in, certificate):
         return service_id, server, server.port
 
     return _build
+
+
+#: Another host, as far as this one can tell: a network namespace behind a veth pair.
+NETNS = "fgextest"
+HOST_SIDE, CLIENT_SIDE = "fgxt0", "fgxt1"
+HOST_IP, CLIENT_IP = "10.199.77.1", "10.199.77.2"
+HOST_IP6, CLIENT_IP6 = "fd00:199:77::1", "fd00:199:77::2"
+
+
+def _take_link_down() -> None:
+    as_root("ip", "netns", "del", NETNS)
+    as_root("ip", "link", "del", HOST_SIDE)
+
+
+@pytest.fixture
+def elsewhere(datapath_in_our_path):
+    """Run a snippet of Python on a client that is not this host, and read what it printed."""
+    if not datapath_in_our_path:
+        pytest.skip("firegex's datapath is not in front of this host")
+    _take_link_down()
+    for step in (
+        ("ip", "netns", "add", NETNS),
+        ("ip", "link", "add", HOST_SIDE, "type", "veth", "peer", "name", CLIENT_SIDE),
+        ("ip", "link", "set", CLIENT_SIDE, "netns", NETNS),
+        ("ip", "addr", "add", f"{HOST_IP}/24", "dev", HOST_SIDE),
+        ("ip", "link", "set", HOST_SIDE, "up"),
+        ("ip", "netns", "exec", NETNS, "ip", "addr", "add", f"{CLIENT_IP}/24",
+         "dev", CLIENT_SIDE),
+        ("ip", "netns", "exec", NETNS, "ip", "link", "set", CLIENT_SIDE, "up"),
+        ("ip", "netns", "exec", NETNS, "ip", "link", "set", "lo", "up"),
+    ):
+        if as_root(*step) is None:
+            _take_link_down()
+            pytest.skip("cannot stage a second host here: no root, or no network namespaces")
+
+    # Only some tests need it, and they say so: a host may have none.
+    as_root("ip", "addr", "add", f"{HOST_IP6}/64", "dev", HOST_SIDE, "nodad")
+    as_root("ip", "netns", "exec", NETNS, "ip", "addr", "add", f"{CLIENT_IP6}/64",
+            "dev", CLIENT_SIDE, "nodad")
+
+    def run(code: str) -> str:
+        return (as_root("ip", "netns", "exec", NETNS, "python3", "-c", code) or "").strip()
+
+    yield run
+    _take_link_down()
+
+
+#: What `tc` makes of a link to have it lose, delay, repeat, reorder and damage packets.
+POOR_LINK = ("netem", "delay", "10ms", "reorder", "80%", "50%", "loss", "3%", "duplicate", "2%",
+             "corrupt", "1%")
+
+#: Uploads and downloads at once over ordinary sockets; prints how many came back whole.
+TRANSFERS = """
+import random, socket, threading
+whole = []
+def transfer(seed):
+    data, got = random.Random(seed).randbytes({size}), b""
+    with socket.create_connection(({host!r}, {port}), timeout=60) as s:
+        threading.Thread(target=lambda: (s.sendall(data), s.shutdown(socket.SHUT_WR))).start()
+        while chunk := s.recv(1 << 16): got += chunk
+    if got == data: whole.append(seed)
+threads = [threading.Thread(target=transfer, args=(seed,)) for seed in range({count})]
+for t in threads: t.start()
+for t in threads: t.join()
+print(len(whole))
+"""
+
+
+def transfers(elsewhere, port: int, count: int) -> int:
+    """How many of `count` connections to an echo came back whole to another host."""
+    return int(elsewhere(TRANSFERS.format(host=HOST_IP, port=port, size=300_000, count=count)) or 0)
 
 
 def start_and_settle(api, service_id: str, wait: float = SETTLE):

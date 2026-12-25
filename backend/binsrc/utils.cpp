@@ -2,6 +2,8 @@
 #define UTILS_CPP
 
 #include <charconv>
+#include <chrono>
+#include <cstdint>
 #include <string>
 #include <unistd.h>
 #include <queue>
@@ -12,6 +14,11 @@
 #include <cstring>
 #include <cerrno>
 #include <mutex>
+
+inline int64_t steady_seconds() {
+    return std::chrono::duration_cast<std::chrono::seconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+}
 
 inline bool unhexlify(const std::string& hex, std::string& decoded) {
     if (hex.size() % 2 != 0) return false;

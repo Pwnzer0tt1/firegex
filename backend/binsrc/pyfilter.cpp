@@ -81,8 +81,8 @@ The packet handler is this line, run for every packet:
 firegex.pyfilters.internals.handle_packet(globals())
 ````
 
-The segments of a TCP stream are put in order by libtins, and nothing here keeps them: what a
-filter needs of the stream so far, the library buffers, within the limits the filter chooses.
+The segments of a TCP stream arrive in order (`classes/connection.cpp`), and nothing here keeps
+them once the service has them: what a filter needs of the stream so far, the library buffers, within the limits the filter chooses.
 
 Names starting with __firegex_ are this binary's: a filter using one may break itself.
 */

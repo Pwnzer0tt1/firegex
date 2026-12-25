@@ -103,7 +103,7 @@ proxy is actually faster.
 |---|---|---|
 | Unit of work | a connection | a packet |
 | Client address | kept: dials your service from the client's IP (not its source port) | kept: the real packets |
-| Reassembly | the kernel's | userspace (libtins) |
+| Reassembly | the kernel's | userspace |
 | If a filter dies | the engine fails open (hand-built) | **the kernel keeps forwarding** |
 | Cost | terminating each connection once | a userspace round trip per packet, per filter |
 | Throughput ([how](../tests/bench/README.md#performance)) | **4035 MB/s** at 1 thread, **13 984** at 8 | 1820 at 1 thread, 2956 at 8 |
@@ -137,6 +137,17 @@ Packets are lifted to userspace and a verdict is handed back; nothing is termina
 filter panics, hangs or crashes, **the kernel keeps forwarding**. The service sees the
 original packets. Connections already open when a service starts or a filter is added are
 inspected from their next packet.
+
+The service only gets bytes the filters have read. A client that crafts its own packets —
+overlapping or fake retransmissions, resets that don't reset, segments out of order — is
+left with a connection that stalls. Two side effects on normal traffic: TCP urgent data
+arrives inline, and TCP Fast Open falls back to a normal handshake.
+
+Two limits:
+
+- **An hour of silence.** After that a connection is read as if it were new, so a pattern
+  split across the pause isn't matched.
+- **A full queue with fail-open on.** The kernel lets those packets through unread.
 
 The costs are a userspace round trip per packet, userspace reassembly, and one process per
 filter in the chain.
