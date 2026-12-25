@@ -43,6 +43,7 @@ def _stage() -> tuple[_QueueStage, _Process, list[str]]:
                  active=True)
     stage = _QueueStage(srv, ChainLink(flt), owner)
     stage.process = _Process()
+    stage._control = stage.process.stdin
     return stage, stage.process, said
 
 
@@ -52,7 +53,7 @@ def test_a_refused_push_leaves_the_binary_running():
     stage, process, _ = _stage()
 
     async def run():
-        pushing = asyncio.create_task(stage._push(b"payload\n"))
+        pushing = asyncio.create_task(stage.reload(stage.link))
         await asyncio.sleep(0)
         stage._ack.set_result((False, "Failed to compile hyperscan db"))
         with pytest.raises(Exception, match="rejected the filters"):
@@ -71,9 +72,52 @@ def test_an_unanswered_push_hands_the_binary_to_its_watchdog(monkeypatch):
 
     async def run():
         with pytest.raises(Exception, match="did not acknowledge"):
-            await stage._push(b"payload\n")
+            await stage.reload(stage.link)
 
     asyncio.run(run())
     assert process.killed
     assert not stage._stopped
     assert any("restarting it" in line for line in said), said
+
+
+# --- reading what a process says ------------------------------------------------
+
+
+def _read(data: list[bytes], limit: int | None = None) -> list[str]:
+    async def run():
+        stream = asyncio.StreamReader()
+        for piece in data:
+            stream.feed_data(piece)
+        stream.feed_eof()
+        return [line async for line in transports._lines(stream, limit)]
+
+    return asyncio.run(run())
+
+
+def test_a_line_longer_than_asyncio_reads_does_not_end_the_reading():
+    """`readline()` raises past 64 KiB: a filter printing one large body ended the pump,
+    the pipe filled behind it, and the engine stopped at its next write."""
+    lines = _read([b"x" * 200_000, b"y\n", b"[warn] still here\n"], limit=100)
+    assert lines == ["x" * 100 + " … (199901 more characters)", "[warn] still here"]
+
+
+def test_a_line_and_a_character_cut_between_two_reads_are_whole():
+    text = "perché\nno\nlast"
+    data = text.encode()
+    assert _read([data[:6], data[6:]]) == ["perché", "no", "last"]
+
+
+def test_a_push_to_a_process_that_exits_fails_at_once():
+    """It used to wait for an answer from a process that was no longer there."""
+    stage, _, _ = _stage()
+
+    async def run():
+        stream = asyncio.StreamReader()
+        pushing = asyncio.create_task(stage.reload(stage.link))
+        await asyncio.sleep(0)
+        stream.feed_eof()
+        await stage._read_events(stream)
+        with pytest.raises(Exception, match="exited"):
+            await asyncio.wait_for(pushing, timeout=1)
+
+    asyncio.run(run())

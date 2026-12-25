@@ -132,7 +132,6 @@ class ServiceManager:
         self._last_crash = 0.0
         #: Carried between lines so a multi-line traceback keeps its severity.
         self._in_traceback = False
-        self._engine_level = LEVEL.INFO
         #: Blocks counted and not yet written, by the token the datapath reported.
         self._unwritten_blocks: dict[str, int] = {}
         #: Rules put back since the log last said so, and when it did.
@@ -143,8 +142,8 @@ class ServiceManager:
         #: token rather than once per block, and forgotten whenever the chain changes.
         self._named: dict[tuple[str, str], str] = {}
         self._owners: dict[str, str] = {}
-        #: Work started after an engine has gone, kept referenced until it is done.
-        self._background: set[asyncio.Task] = set()
+        #: The recoveries under way, kept referenced until they are done.
+        self._recovering: set[asyncio.Task] = set()
         #: Ports guarded by engines still draining, so a table rebuild puts them back too.
         self._draining_guards: list[set[tuple[str, int]]] = []
 
@@ -284,7 +283,7 @@ class ServiceManager:
         )
         if found:
             try:
-                pattern = base64.b64decode(found[0]["pattern"]).decode(errors="replace")
+                pattern = base64.b64decode(found[0]["pattern"]).decode(errors="backslashreplace")
             except Exception:
                 pattern = "?"
             return f"{found[0]['fname']}: /{pattern}/"
@@ -292,9 +291,6 @@ class ServiceManager:
         if found:
             return found[0]["name"]
         return rule_id
-
-    def _on_output(self, _service_id: str, text: str):
-        self.log.add(LEVEL.OUTPUT, text)
 
     def _on_exception(self, _service_id: str):
         """A filter threw, and the chunk went through unfiltered.
@@ -335,12 +331,11 @@ class ServiceManager:
                 continue
             if stripped.startswith("["):
                 # An engine line carries its own tag, and ends any traceback before it.
-                self._engine_level = LEVEL.INFO
+                level = LEVEL.INFO
                 if "[warn]" in stripped or "[warning]" in stripped:
-                    self._engine_level = LEVEL.WARN
+                    level = LEVEL.WARN
                 elif "[error]" in stripped or "[fatal]" in stripped:
-                    self._engine_level = LEVEL.ERROR
-                level = self._engine_level
+                    level = LEVEL.ERROR
                 self._in_traceback = False
             elif stripped.startswith("Traceback (most recent call last)") or stripped.startswith(
                 "thread '"
@@ -363,28 +358,14 @@ class ServiceManager:
         """A datapath process is gone and nobody asked it to go.
 
         Scheduled rather than awaited: this is called from the task that was watching the
-        process, and the recovery below stops and starts the service — which cancels that
-        very task. Doing it inline would have the watchdog cancel itself half way through.
+        process, and the recovery stops and starts the service, which cancels that very task.
         """
-        #: A bare `create_task` swallows whatever the coroutine raises, and the first
-        #: version of this recovery did exactly that: a wrong constant name meant the
-        #: restart never ran, while the line reporting the crash still appeared — a
-        #: watchdog that says the right thing and does nothing. Anything that goes wrong
-        #: in here is the operator's business too.
-        task = asyncio.create_task(self._recover_datapath(what, returncode))
+        task = asyncio.create_task(self._recover_datapath(self.transport, what, returncode))
+        self._recovering.add(task)
+        task.add_done_callback(self._recovering.discard)
 
-        def _complain(done: asyncio.Task):
-            if done.cancelled():
-                return
-            if done.exception():
-                self.log.add(
-                    LEVEL.ERROR,
-                    f"could not recover the datapath: {done.exception()!r}",
-                )
-
-        task.add_done_callback(_complain)
-
-    async def _recover_datapath(self, what: str, returncode: int) -> None:
+    async def _recover_datapath(self, died: transports.Transport | None, what: str,
+                                returncode: int) -> None:
         """Bring the datapath back, a bounded number of times.
 
         **The nftables rules outlive the process**, which is what makes this worth doing
@@ -399,35 +380,41 @@ class ServiceManager:
         not become a restart loop; when the budget is spent the service is stopped for
         good, which takes the rules off and makes the failure visible.
         """
-        if not self.active or self.transport is None:
-            return  # already being stopped on purpose
-        now = time.monotonic()
-        if now - self._last_crash > CRASH_COUNTER_RESET:
-            self._crash_count = 0
-        self._last_crash = now
-        self._crash_count += 1
-        self.log.add(
-            LEVEL.ERROR,
-            f"{what} exited on its own with code {returncode} — its rules are still in "
-            f"place, so nothing was filtering this service",
-        )
-        if self._crash_count > MAX_RESTART_ATTEMPTS:
+        async with self.lock:
+            # Asked under the lock, and of the datapath that died: an operator who stopped
+            # or restarted the service meanwhile has already dealt with it.
+            if not self.active or self.transport is not died:
+                return
+            now = time.monotonic()
+            if now - self._last_crash > CRASH_COUNTER_RESET:
+                self._crash_count = 0
+            self._last_crash = now
+            self._crash_count += 1
             self.log.add(
                 LEVEL.ERROR,
-                f"it has done that {self._crash_count} times; stopping the service "
-                f"instead of restarting it again",
+                f"{what} exited on its own with code {returncode} — its rules are still in "
+                f"place, so nothing was filtering this service",
             )
-            await self.disable()
-            return
-        self.log.add(
-            LEVEL.WARN,
-            f"restarting it ({self._crash_count}/{MAX_RESTART_ATTEMPTS})",
-        )
-        try:
-            await self.restart()
-        except Exception as e:
-            self.log.add(LEVEL.ERROR, f"could not restart it: {e}")
-            await self.disable()
+            try:
+                if self._crash_count > MAX_RESTART_ATTEMPTS:
+                    self.log.add(
+                        LEVEL.ERROR,
+                        f"it has done that {self._crash_count} times; stopping the service "
+                        f"instead of restarting it again",
+                    )
+                    await self._disable()
+                    return
+                self.log.add(
+                    LEVEL.WARN,
+                    f"restarting it ({self._crash_count}/{MAX_RESTART_ATTEMPTS})",
+                )
+                await self._disable(handing_over=True)
+                await self._enable()
+            except Exception as e:
+                # Nobody is waiting for this task, so what goes wrong in it is said here or
+                # nowhere: a watchdog that reports the crash and then does nothing.
+                self.log.add(LEVEL.ERROR, f"could not restart it: {e}")
+                await self._disable()
 
     def _on_over_limit(self, refused: int) -> None:
         """The connection limit turned something away. Say so, and keep the count.
@@ -463,45 +450,100 @@ class ServiceManager:
 
     # --- lifecycle ------------------------------------------------------------
 
+    # Everything below is done under `self.lock`, held once from beginning to end; the
+    # methods with an underscore expect it held already. `active` is asked under it too.
+    # Asked first, two starts arriving together — a double click, or an operator's start
+    # racing the watchdog's restart — both saw a stopped service, and the second built a
+    # datapath of its own over the first, whose engine was left running with nobody holding
+    # it; and a stop arriving while a start was in progress saw a service that was not active
+    # yet, returned at once, and was simply lost.
+
     async def enable(self):
-        # Asked under the lock, not before it. Asked first, two starts arriving together —
-        # a double click, or an operator's start racing the watchdog's restart — both saw
-        # a stopped service, and the second built a datapath of its own over the first:
-        # the first engine was left running with nobody holding it.
+        async with self.lock:
+            await self._enable()
+
+    async def disable(self, persist: bool = True, drain: bool = True):
+        """Stop filtering this service. See `_disable`."""
+        async with self.lock:
+            await self._disable(persist=persist, drain=drain)
+
+    async def refresh(self, srv: Service, undo=None):
+        """The service's own definition changed, which the datapath cannot absorb."""
         async with self.lock:
             if self.active:
-                return
-            self.transport = transports.build(
-                self.srv,
-                on_block=self._on_block,
-                on_output=self._on_output,
-                on_exception=self._on_exception,
-                on_engine=self._on_engine,
-                on_over_limit=self._on_over_limit,
-                on_died=self._on_datapath_died,
-            )
+                await self._rebuild(undo, srv)
+            else:
+                self.srv = srv
+
+    async def _rebuild(self, undo, srv: Service | None = None) -> None:
+        """Stop and start again on what was edited — and on what was there before, should it
+        not start.
+
+        The rebuild stops the service before it finds out, so undoing the edit in the
+        database alone left it stopped: the operator was told their change had been
+        refused, which reads as "nothing happened", while the service they had been
+        editing was no longer protecting anything.
+        """
+        was = self.srv
+        try:
+            await self._disable(handing_over=True)
+            self.srv = srv or was
+            await self._enable()
+        except Exception:
+            self.srv = was
+            if undo:
+                undo()
+            self.reload_addresses()
+            if self.active:
+                raise  # it could not even be stopped
             try:
-                steer = await self.transport.start(self.chain())
-                self._steer = steer
-                # Clear first: a stale rule from a crashed run would otherwise sit in
-                # front of the new one and send traffic nowhere.
-                nft.delete(self.srv)
-                nft.add(self.srv, **steer)
+                await self._enable()
+                self.log.add(LEVEL.WARN, "the change was refused, so the service was started "
+                                         "again as it was before it")
             except Exception as e:
-                self.log.add(LEVEL.ERROR, f"could not start: {e}")
+                self.log.add(LEVEL.ERROR, f"could not start it again as it was either: {e}")
+            raise
+
+    async def _enable(self) -> None:
+        if self.active:
+            return
+        self.transport = transports.build(
+            self.srv,
+            on_block=self._on_block,
+            on_exception=self._on_exception,
+            on_engine=self._on_engine,
+            on_over_limit=self._on_over_limit,
+            on_died=self._on_datapath_died,
+        )
+        try:
+            self._steer = await self.transport.start(self.chain())
+            # Clear first: a stale rule from a crashed run would otherwise sit in
+            # front of the new one and send traffic nowhere.
+            nft.delete(self.srv)
+            nft.add(self.srv, **self._steer)
+        except Exception as e:
+            self.log.add(LEVEL.ERROR, f"could not start: {e}")
+            try:
+                # The rules of the addresses before the one that was refused are in, and
+                # would go on steering traffic at a datapath that is about to be gone.
+                nft.delete(self.srv)
+            finally:
                 await self.transport.stop()
                 self.transport = None
-                raise
-            self._set_status(True)
-            await self._claim_udp(self.srv.addresses)
-            self.log.add(
-                LEVEL.INFO,
-                f"started on the {self.srv.transport} layer, "
-                f"{len([link for link in self.chain() if link.filter.active])} filter(s) active",
-            )
+            raise
+        self._set_status(True)
+        await self._claim_udp(self.srv.addresses)
+        self.log.add(
+            LEVEL.INFO,
+            f"started on the {self.srv.transport} layer, "
+            f"{self._active_filters()} filter(s) active",
+        )
 
-    async def disable(self, persist: bool = True, handing_over: bool = False,
-                      drain: bool = True):
+    def _active_filters(self) -> int:
+        return sum(1 for link in self.chain() if link.filter.active)
+
+    async def _disable(self, persist: bool = True, handing_over: bool = False,
+                       drain: bool = True) -> None:
         """Stop filtering this service.
 
         The connections the datapath is carrying are not cut (`drain`): the rules come
@@ -511,52 +553,30 @@ class ServiceManager:
         them unfiltered. Only shutting firegex down cuts them, since the rules that bring
         their answers home go with it.
         """
-        # Under the lock for the same reason: a stop arriving while a start was still in
-        # progress saw a service that was not active yet, returned at once, and the start
-        # then finished — so the stop the operator asked for was simply lost.
-        async with self.lock:
-            self.flush_blocks()
-            if not self.active:
-                # One that was meant to run and could not — at boot, or after a failed
-                # rebuild — is not running, and stopping it is still a decision: kept as
-                # it was, the next boot would try to start it again.
-                if persist and self.srv.status == STATUS.ACTIVE:
-                    self._set_status(False)
-                return
-            guarded = nft.delete(self.srv, keep_guards=True)
-            if guarded:
-                self._draining_guards.append(guarded)
-            self._steer = {}
-            # A restart claims them again in a moment, from the engine replacing this one.
-            if not handing_over:
-                await self._release_udp(self.srv.addresses)
-            if self.transport:
-                if drain:
-                    retired_now = False
-
-                    def _on_retired():
-                        nonlocal retired_now
-                        retired_now = True
-                        self._in_background(self._engine_gone(guarded))
-
-                    await self.transport.retire(
-                        keep_filtering=handing_over,
-                        then=_on_retired,
-                    )
-                    if retired_now and self._background:
-                        await asyncio.gather(*list(self._background))
-                else:
-                    await self.transport.stop()
-                    await self._engine_gone(guarded)
-                self.transport = None
-            else:
-                await self._engine_gone(guarded)
-            self._set_status(False, persist=persist)
-            self.log.add(LEVEL.INFO, "stopped")
-
-    async def restart(self):
-        await self.disable(handing_over=True)
-        await self.enable()
+        self.flush_blocks()
+        if not self.active:
+            # One that was meant to run and could not — at boot, or after a failed
+            # rebuild — is not running, and stopping it is still a decision: kept as
+            # it was, the next boot would try to start it again.
+            if persist and self.srv.status == STATUS.ACTIVE:
+                self._set_status(False)
+            return
+        guarded = nft.delete(self.srv, keep_guards=True)
+        if guarded:
+            self._draining_guards.append(guarded)
+        self._steer = {}
+        # A restart claims them again in a moment, from the engine replacing this one.
+        if not handing_over:
+            await self._release_udp(self.srv.addresses)
+        if drain:
+            await self.transport.retire(keep_filtering=handing_over,
+                                        then=lambda: self._engine_gone(guarded))
+        else:
+            await self.transport.stop()
+            await self._engine_gone(guarded)
+        self.transport = None
+        self._set_status(False, persist=persist)
+        self.log.add(LEVEL.INFO, "stopped")
 
     async def put_rules_back(self) -> None:
         """Steer this service at its datapath again, after something else removed the rules.
@@ -568,15 +588,14 @@ class ServiceManager:
         """
         async with self.lock:
             for guarded in self._draining_guards:
-                for l4, port in guarded:
-                    nft.cmd(nft._element("add", l4, port))
-            if not self.active or self.transport is None:
+                nft.guard(guarded)
+            if not self.active:
                 return
             nft.delete(self.srv)
             nft.add(self.srv, **self._steer)
-            for port in (self._steer.get("udp_ports") or {}).values():
-                if (L4.UDP, int(port)) not in nft._guarded.get(str(self.srv.id), set()):
-                    nft._guard(self.srv, L4.UDP, port)
+            # The relays no address points at any more are still bound.
+            nft.guard({(L4.UDP, port) for port in self._steer.get("udp_ports", {}).values()},
+                      self.srv)
             # Whatever arrived while the rules were gone went straight to the service, and
             # a datagram flow that did so would go on doing it.
             await self._claim_udp(self.srv.addresses)
@@ -595,28 +614,6 @@ class ServiceManager:
                 "manages this host's nftables leave the `fgex` tables alone.",
             )
 
-    async def _back_as_it_was(self, undo) -> None:
-        """A rebuild the new configuration could not survive: put the old one back, and
-        the service with it.
-
-        The rebuild stopped the service before it found out, so undoing the edit in the
-        database alone left it stopped — the operator was told their change had been
-        refused, which reads as "nothing happened", while the service they had been
-        editing was no longer protecting anything.
-        """
-        if undo:
-            undo()
-        self.reload_addresses()
-        if self.active:
-            return
-        try:
-            await self.enable()
-        except Exception as e:
-            self.log.add(LEVEL.ERROR, f"could not start it again as it was either: {e}")
-            return
-        self.log.add(LEVEL.WARN, "the change was refused, so the service was started again "
-                                 "as it was before it")
-
     async def update_chain(self, undo=None):
         """Push the current chain to a running datapath.
 
@@ -632,36 +629,24 @@ class ServiceManager:
 
         `undo` puts the database back as it was before the edit. A rebuild that fails has
         already stopped the service, so it is not enough for the caller to undo the edit
-        afterwards: the service is started again on what `undo` restored — see
-        `_back_as_it_was`.
+        afterwards — see `_rebuild`.
         """
-        restart = False
         # What was refused before this edit is written under the names it had, and what
         # is refused after it is looked up again.
         self.flush_blocks()
         self._named.clear()
         self._owners.clear()
         async with self.lock:
-            if not self.active or not self.transport:
+            if not self.active:
                 return
             try:
                 await self.transport.reload(self.chain())
             except transports.ChainShapeChanged:
-                restart = True
-        if restart:
-            self.log.add(LEVEL.INFO, "the chain changed shape; rebuilding it")
-            try:
-                await self.restart()
-            except Exception:
-                await self._back_as_it_was(undo)
-                raise
-            return
-        self.log.add(
-            LEVEL.INFO,
-            f"filters reloaded, "
-            f"{len([link for link in self.chain() if link.filter.active])} active "
-            f"(no connection was dropped)",
-        )
+                self.log.add(LEVEL.INFO, "the chain changed shape; rebuilding it")
+                await self._rebuild(undo)
+                return
+            self.log.add(LEVEL.INFO, f"filters reloaded, {self._active_filters()} active "
+                                     f"(no connection was dropped)")
 
     async def address_added(self, address_id: str, undo=None):
         """Steer one more address at the datapath that is already running.
@@ -675,122 +660,92 @@ class ServiceManager:
         reopened. Saying so and rebuilding beats installing a rule that redirects
         traffic at a socket which will refuse it.
         """
-        was_dual = self.srv.has_ipv6_tcp
-        self.reload_addresses()
-        if not self.active:
-            return
-        # Asked of the transport the kernel sees, not of what the service speaks: the
-        # one listener that has a family to get wrong is the TCP one. Anything relayed
-        # per address — datagrams, and QUIC — binds a socket for the new address when it
-        # arrives, in whatever family that address is, so there is nothing to reopen.
-        if (
-            self.srv.transport == transports.TRANSPORT.PROXY
-            and self.srv.carries(L4.TCP)
-            and self.srv.has_ipv6_tcp
-            and not was_dual
-            and self.transport is not None
-            and not self.transport.is_dual_stack
-        ):
+        async with self.lock:
+            was_dual = self.srv.has_ipv6_tcp
+            self.reload_addresses()
+            added = next((a for a in self.srv.addresses if a.id == address_id), None)
+            if not self.active or added is None:
+                return
+            if self.srv.transport == transports.TRANSPORT.PROXY:
+                # Asked of the transport the kernel sees, not of what the service speaks:
+                # the one listener that has a family to get wrong is the TCP one. Anything
+                # relayed per address — datagrams, and QUIC — binds a socket for the new
+                # address when it arrives, in whatever family that address is.
+                if (self.srv.has_ipv6_tcp and not was_dual
+                        and not self.transport.is_dual_stack):
+                    self.log.add(LEVEL.INFO, "the first IPv6 address needs a listener that "
+                                             "can accept one; rebuilding")
+                    await self._rebuild(undo)
+                    return
+                await self._tell_engine(added)
+            nft.add(self.srv, [added], **self._steer)
+            await self._claim_udp([added])
             self.log.add(
                 LEVEL.INFO,
-                "the first IPv6 address needs a listener that can accept one; rebuilding",
+                f"also protecting {added.ip_int}:{added.port} (no connection was dropped)",
             )
-            try:
-                await self.restart()
-            except Exception:
-                await self._back_as_it_was(undo)
-                raise
-            return
-        added = [addr for addr in self.srv.addresses if addr.id == address_id]
-        if not added:
-            return
-        async with self.lock:
-            # Asked again under the lock: the service may have been stopped while this
-            # was waiting for it, and there is then no datapath to point anything at.
-            if not self.active or self.transport is None:
+
+    async def _tell_engine(self, addr: Address) -> None:
+        """What the running engine has to know of a new address before a rule points
+        traffic at it."""
+        if transports.fronted_by_the_listener(self.srv, addr):
+            # The one shared listener recovers where each connection was headed from
+            # conntrack, so the only thing it can need told is that this address fronts a
+            # service somewhere else — and an address that is simply the service needs
+            # nothing at all. Which of the two it is, and in exactly which words, is
+            # `transports.announcement`'s to decide, as it is for the list the engine is
+            # launched with: an address that was there when the service started and one
+            # added a minute later cannot mean two things.
+            said = transports.announcement(self.srv, addr)
+            if said is None:
                 return
-            # UDP is relayed by one socket per address — and QUIC by one endpoint per
-            # address, for the same reason — so a new address is a new relay, opened on
-            # the engine that is already running, before the rule that will point traffic
-            # at it exists. The engine owns the map of them: `_steer`
-            # carries that same dict, so what is opened here is what the rule finds.
-            if self.srv.transport == transports.TRANSPORT.PROXY:
-                for addr in added:
-                    if transports.fronted_by_the_listener(self.srv, addr):
-                        # A TCP address is fronted by the one shared listener, which
-                        # recovers where each connection was headed from conntrack — so
-                        # the only thing it can need told is that this address fronts a
-                        # service somewhere else. An address that is simply the service
-                        # needs nothing at all, which is every address until one says so.
-                        #
-                        # Which of the two it is, and in exactly which words, is
-                        # `transports.announcement`'s to decide: the startup list the
-                        # engine is launched with (`FGEX_PROXY_TARGETS`) is built from the
-                        # same function, so an address that was there when the service
-                        # started and one added a minute later cannot mean two things.
-                        said = transports.announcement(self.srv, addr)
-                        if said is not None:
-                            # One announcement per address, and an interface stands for
-                            # every address it carries: the engine keys this map on what
-                            # `SO_ORIGINAL_DST` hands back, which is never an interface
-                            # name. Skipped instead, an HTTPS edge added on `eth0:443`
-                            # was never announced and the engine dialled :443 instead of
-                            # the service.
-                            for host in interface_addresses(addr.ip_int):
-                                await self.transport.publish(
-                                    (host, addr.port),
-                                    said.word,
-                                    said.onward,
-                                    (host, said.target_port) if said.target_port else None,
-                                )
-                        continue
-                    try:
-                        host = udp_relay_host(addr.ip_int)
-                    except NoRelayAddress as e:
-                        raise transports.UnsupportedChain(str(e)) from e
-                    # The relay's upstream *is* the answer to the same question: what is
-                    # bound here forwards to where the service is, which is the target
-                    # when there is one and the address itself when there is not.
-                    await self.transport.add_udp_target(
-                        host, addr.target_port or addr.port, UPSTREAM.env(addr.upstream)
-                    )
-            nft.add(self.srv, added, **self._steer)
-            await self._claim_udp(added)
-        self.log.add(
-            LEVEL.INFO,
-            f"also protecting {added[0].ip_int}:{added[0].port} (no connection was dropped)",
+            # An interface stands for every address it carries: the engine keys this map on
+            # what `SO_ORIGINAL_DST` hands back, which is never an interface name.
+            for host in interface_addresses(addr.ip_int):
+                await self.transport.publish(
+                    (host, addr.port), said.word, said.onward,
+                    (host, said.target_port) if said.target_port else None,
+                )
+            return
+        # UDP is relayed by one socket per address — and QUIC by one endpoint per address,
+        # for the same reason — so a new address is a new relay. The engine owns the map of
+        # them, and `_steer` carries that same dict, so what is opened here is what the rule
+        # finds. The relay sends to where the service is: the target when there is one, and
+        # the address itself when there is not.
+        try:
+            host = udp_relay_host(addr.ip_int)
+        except NoRelayAddress as e:
+            raise transports.UnsupportedChain(str(e)) from e
+        await self.transport.add_udp_target(
+            host, addr.target_port or addr.port, UPSTREAM.env(addr.upstream)
         )
 
     async def address_removed(self, address_id: str):
         """Stop steering one address, leaving the rest of the service running."""
-        gone = [addr for addr in self.srv.addresses if addr.id == address_id]
-        if gone:
-            async with self.lock:
-                if self.active:
-                    nft.delete(self.srv, gone)
-                    await self._release_udp(gone)
-                    # And the engine's own note of where this address fronted, so its
-                    # map cannot come to disagree with the rules that feed it.
-                    for addr in gone:
-                        if (self.srv.transport == transports.TRANSPORT.PROXY
-                                and transports.fronted_by_the_listener(self.srv, addr)):
-                            # Every address it was announced under, or the engine keeps
-                            # fronting one this service no longer protects.
-                            for host in interface_addresses(addr.ip_int):
-                                try:
-                                    await self.transport.withdraw((host, addr.port))
-                                except Exception as e:
-                                    self.log.add(
-                                        LEVEL.WARN,
-                                        f"could not withdraw {addr.ip_int}: {e}")
+        async with self.lock:
+            gone = next((a for a in self.srv.addresses if a.id == address_id), None)
+            if gone is None:
+                return
             if self.active:
-                self.log.add(LEVEL.INFO, f"no longer protecting {gone[0].ip_int}:{gone[0].port}")
-        # Dropped from the list here rather than re-read from the database, because the
-        # row is still there: the caller takes the rules back before deleting it, so
-        # that nothing is deleted while traffic is still being steered at it. Re-reading
-        # would put the address straight back, and the next restart would re-protect an
-        # address that no longer exists.
-        self.srv.addresses = [addr for addr in self.srv.addresses if addr.id != address_id]
+                nft.delete(self.srv, [gone])
+                await self._release_udp([gone])
+                if (self.srv.transport == transports.TRANSPORT.PROXY
+                        and transports.fronted_by_the_listener(self.srv, gone)):
+                    # And the engine's own note of where this address fronted — under every
+                    # address it was announced as — so its map cannot come to disagree with
+                    # the rules that feed it.
+                    for host in interface_addresses(gone.ip_int):
+                        try:
+                            await self.transport.withdraw((host, gone.port))
+                        except Exception as e:
+                            self.log.add(LEVEL.WARN, f"could not withdraw {gone.ip_int}: {e}")
+                self.log.add(LEVEL.INFO, f"no longer protecting {gone.ip_int}:{gone.port}")
+            # Dropped from the list here rather than re-read from the database, because the
+            # row is still there: the caller takes the rules back before deleting it, so
+            # that nothing is deleted while traffic is still being steered at it. Re-reading
+            # would put the address straight back, and the next restart would re-protect an
+            # address that no longer exists.
+            self.srv.addresses = [a for a in self.srv.addresses if a.id != address_id]
 
     # --- UDP flows conntrack is still carrying -------------------------------------
 
@@ -878,11 +833,6 @@ class ServiceManager:
             "{gone} UDP flow(s) left pointing at a stopped engine were let go",
         )
 
-    def _in_background(self, work) -> None:
-        task = asyncio.get_running_loop().create_task(work)
-        self._background.add(task)
-        task.add_done_callback(self._background.discard)
-
     def traffic(self) -> dict:
         """How much has arrived, and how much of it was refused.
 
@@ -904,21 +854,6 @@ class ServiceManager:
             "connections": counters.get("seen"),
             "connections_refused": counters.get("refused"),
         }
-
-    async def refresh(self, srv: Service):
-        """The service's own definition changed, which the datapath cannot absorb."""
-        was_active = self.active
-        if was_active:
-            await self.disable(handing_over=True)
-        self.srv = srv
-        if was_active:
-            await self.enable()
-
-    async def next(self, status: str):
-        if status == STATUS.ACTIVE:
-            await self.enable()
-        else:
-            await self.disable()
 
     def _set_status(self, active: bool, persist: bool = True):
         self.active = active
@@ -1009,7 +944,8 @@ class FirewallManager:
                     forget_log(srv_id)
 
     async def close(self):
-        """Stop every service. Deliberately *not* the end of the capture interface.
+        """Stop every service and take firegex's table out of the kernel. Deliberately
+        *not* the end of the capture interface.
 
         `reset()` closes and re-initialises without the process going anywhere, so
         releasing here would make the device disappear and come back underneath whatever
@@ -1025,6 +961,7 @@ class FirewallManager:
             except Exception:
                 self.services.pop(key, None)
         await transports.stop_draining()
+        nft.reset()
         stats.flush(self.db, force=True)
 
     def release_capture(self) -> None:

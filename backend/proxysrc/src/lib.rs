@@ -2,11 +2,12 @@
 //!
 //! An alternative to the NFQUEUE engine: instead of lifting packets to userspace and
 //! handing a verdict back to the kernel, terminate the connection and own both halves.
-//! That buys exact rewriting, kernel-side reassembly and real backpressure — and costs
-//! the kernel's fail-open backstop, which [`filter`] rebuilds by hand.
+//! That buys kernel-side reassembly and real backpressure — and costs the kernel's
+//! fail-open backstop, which [`filter`] rebuilds by hand.
 
 pub mod control;
 pub mod debug;
+pub mod exchange;
 pub mod filter;
 pub mod h1up;
 pub mod h2;

@@ -1,6 +1,5 @@
 import { ActionIcon, Alert, Badge, Box, Button, Card, Code, Group, LoadingOverlay, Menu, Space, Stack, Text, Title, Tooltip } from '@mantine/core';
 import { DragDropContext, Draggable, Droppable } from '@hello-pangea/dnd';
-import { useQueryClient } from '@tanstack/react-query';
 import { useState } from 'react';
 import { BsPlusLg } from 'react-icons/bs';
 import { FaArrowLeft, FaCode, FaPlay, FaStop } from 'react-icons/fa';
@@ -13,9 +12,8 @@ import FilterCard from '../../components/Services/FilterCard';
 import LogPanel from '../../components/Services/LogPanel';
 import { addressSummary, ServiceMenu, transportLabel, transportSummary } from '../../components/Services/ServiceRow';
 import StatsPanel from '../../components/Services/StatsPanel';
-import { decrypts, Filter, FilterKind, protoLabel, serviceFiltersQuery, serviceQueryKey, services, servicesQuery, Transport } from '../../components/Services/utils';
+import { decrypts, Filter, FilterKind, protoLabel, serviceFiltersQuery, services, servicesQuery, Transport, useServiceAction } from '../../components/Services/utils';
 import YesNoModal from '../../components/YesNoModal';
-import { errorNotify, okNotify } from '../../js/utils';
 import { LEVEL_COLOR, Pill, serviceStateLabel, serviceTone } from '../../components/Shell/ui';
 
 /** A unix second, as a human reads it. */
@@ -24,35 +22,18 @@ const stamp = (seconds: number) => new Date(seconds * 1000).toLocaleString()
 export default function ServiceDetails() {
     const { srv } = useParams()
     const navigate = useNavigate()
-    const queryClient = useQueryClient()
     const allServices = servicesQuery()
     const service = allServices.data?.find(s => s.service_id === srv)
     const filters = serviceFiltersQuery(srv ?? "")
     const [editOpen, setEditOpen] = useState(false)
     const [deleteOpen, setDeleteOpen] = useState(false)
-    const [busy, setBusy] = useState(false)
+    const { busy, run } = useServiceAction()
 
     if (allServices.isLoading) return <LoadingOverlay visible />
     if (!srv || !service) return <Navigate to="/services" replace />
 
     const chain: Filter[] = filters.data ?? []
     const running = service.status === "active"
-    const refresh = () => queryClient.invalidateQueries({ queryKey: serviceQueryKey })
-
-    const run = async (what: () => Promise<string | undefined>, failure: string, success?: [string, string]) => {
-        setBusy(true)
-        try {
-            const err = await what()
-            if (err) errorNotify(failure, err)
-            else {
-                if (success) okNotify(success[0], success[1])
-                refresh()
-            }
-        } catch (err) {
-            errorNotify(failure, `${err}`)
-        }
-        setBusy(false)
-    }
 
     const addFilter = (kind: string) => run(
         () => services.addFilter(srv, {
@@ -170,8 +151,13 @@ export default function ServiceDetails() {
         </Group>
 
         <Space h="md" />
-        {chain.length === 0
-            ? <Box className="center-flex-row">
+        {/* Nothing inspecting it is something to say of a service, not of a list that has
+            not arrived. */}
+        {!filters.data
+            ? <Text ta="center" size="sm" c="dimmed">
+                {filters.isError ? "The filters of this service could not be loaded." : "Loading…"}
+            </Text>
+            : chain.length === 0 ? <Box className="center-flex-row">
                 <Space h="lg" />
                 <Text ta="center">Nothing is inspecting this service yet.</Text>
                 <Text ta="center" size="sm" c="dimmed">
@@ -206,7 +192,6 @@ export default function ServiceDetails() {
                                         filter={filter}
                                         serviceId={srv}
                                         position={index}
-                                        transport={service.transport}
                                         proto={service.proto}
                                         dragHandle={dragProvided.dragHandleProps}
                                     />
@@ -231,9 +216,8 @@ export default function ServiceDetails() {
             opened={deleteOpen}
             onClose={() => setDeleteOpen(false)}
             action={async () => {
-                await run(() => services.remove(srv), "Could not delete the service",
-                    ["Service deleted", `${service.name} is gone`])
-                navigate("/services")
+                if (await run(() => services.remove(srv), "Could not delete the service",
+                    ["Service deleted", `${service.name} is gone`])) navigate("/services")
             }}
         />
     </>

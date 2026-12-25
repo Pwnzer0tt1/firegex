@@ -195,7 +195,7 @@ class _Engine:
 
     async def retire(self, keep_filtering, then=None):
         if then:
-            then()
+            await then()
 
 
 @pytest.fixture
@@ -223,11 +223,6 @@ def manager(transport=TRANSPORT.PROXY) -> firewall.ServiceManager:
     return firewall.ServiceManager(srv, _Log())
 
 
-async def settled(service: firewall.ServiceManager):
-    while service._background:
-        await asyncio.gather(*list(service._background))
-
-
 def test_starting_claims_every_udp_flow_and_spares_the_quic_ones_an_engine_carries(asked):
     calls, _ = asked
     asyncio.run(manager().enable())
@@ -244,7 +239,6 @@ def test_stopping_lets_the_datagram_flows_go_and_the_engines_ports_after_it(aske
         await service.enable()
         calls.clear()
         await service.disable()
-        await settled(service)
 
     asyncio.run(run())
     assert calls[0] == ("forget", {"moved": [("10.0.0.1/32", 53)],
@@ -262,8 +256,7 @@ def test_a_restart_leaves_the_flows_for_the_engine_replacing_it(asked):
     async def run():
         await service.enable()
         calls.clear()
-        await service.restart()
-        await settled(service)
+        await service.refresh(service.srv)
 
     asyncio.run(run())
     forgets = [kw for kind, kw in calls if kind == "forget"]
@@ -281,7 +274,6 @@ def test_the_other_layers_leave_conntrack_alone(asked):
     async def run():
         await service.enable()
         await service.disable()
-        await settled(service)
 
     asyncio.run(run())
     assert [c for c in calls if c[0] == "forget"] == [], calls

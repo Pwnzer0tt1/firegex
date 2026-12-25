@@ -179,7 +179,7 @@ export default function StatsPanel({ serviceId }: { serviceId: string }) {
         : { seconds: seconds ?? 3600, step })
     const data = stats.data
 
-    const useRelative = (value: number) => { setSeconds(value); setCustom(null) }
+    const pickRelative = (value: number) => { setSeconds(value); setCustom(null) }
 
     return <Card withBorder radius="md" p="md" bg="transparent"
         style={{ borderColor: 'var(--fourth_color)' }}>
@@ -220,7 +220,7 @@ export default function StatsPanel({ serviceId }: { serviceId: string }) {
         <Group justify="space-between" gap="xs" wrap="wrap">
             <Group gap={6} wrap="nowrap">
                 <SegmentedControl size="xs" value={custom ? "" : String(seconds ?? "")}
-                    onChange={v => useRelative(Number(v))}
+                    onChange={v => pickRelative(Number(v))}
                     data={RANGES.map(r => ({ label: r.label, value: String(r.seconds) }))} />
                 {/* Two instants, for looking at something that has already happened —
                     a round that ended, an attack somebody described afterwards. */}

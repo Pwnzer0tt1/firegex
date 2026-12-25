@@ -123,9 +123,12 @@ body is (once if both arrive together).
 - `body_decoded` — `body` decoded per `content_encoding` (`gzip`, `br`, `deflate`,
   `zstd`); `False` if decoding failed.
 - `keep_alive`, `should_upgrade`, `upgrading_to_h2`, `upgrading_to_ws: bool`
+  `should_upgrade` is true on a request that asks to leave HTTP and on the response that
+  agrees; until the service agrees, what follows is still read as requests.
 - `ws_stream: list[websockets.frames.Frame]` — decoded WebSocket frames
   ([websockets docs](https://websockets.readthedocs.io/en/stable/)).
-- `stream: bytes` — raw WebSocket traffic in this direction, once `should_upgrade`.
+- `stream: bytes` — what this direction carries once it is neither HTTP nor readable as
+  WebSocket: another protocol, or a `CONNECT` tunnel.
 - `headers_complete`, `message_complete: bool`, `total_size: int`
 - `history: HttpHistory` — see [below](#httphistory-alias-httpstreamhistory--http-only).
 
@@ -221,7 +224,7 @@ from firegex.pyfilters import FullStreamAction, ExceptionAction
 
   | Value | Effect |
   |---|---|
-  | `FLUSH` (default) | Flush and keep going (a body too large to decode is handed over still encoded). |
+  | `FLUSH` (default) | Flush and keep going. A body too large to decode is handed over still encoded; a WebSocket frame larger than the cap is passed over, and after a compressed one that cannot be decoded within it the rest of that direction arrives in `stream`. |
   | `DROP` | Drop the rest, like `DROP`. |
   | `REJECT` | Close the connection. |
   | `ACCEPT` | Stop calling filters; accept the rest. |

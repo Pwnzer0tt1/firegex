@@ -39,8 +39,8 @@
 //! malformed in HTTP/2 and HTTP/3 as well, and nothing here tries to repair it: the frames
 //! are forwarded as they came, and the rendering carries the same disagreement — which an
 //! HTTP/1 parser reads as a message that does not end where it said it would. That is what
-//! the library's invalid-encoding action is for, and it refuses by default, which is the
-//! same answer the same traffic gets over HTTP/1.1.
+//! the library's invalid-encoding action is for, and the filter gets the same say in it
+//! that it has over HTTP/1.1.
 //!
 //! What it is *not* is a translation the service ever sees: upstream, the message goes
 //! back out in the version it arrived in, re-encoded by the same library that parsed it.
@@ -57,11 +57,12 @@
 //! two renderings that can come to disagree — the same argument the [`Incoming`] trait
 //! already makes *within* one protocol, one level up. The day they diverge the symptom is
 //! a pattern that matches over HTTP/3 and not over HTTP/2, silently, which is the failure
-//! this whole engine is arranged against. So the rendering lives here once, and
-//! [`crate::h2`] and [`crate::h3`] are what is left of each protocol after it is taken
-//! out: an adapter to somebody else's parser.
+//! this whole engine is arranged against. So the rendering lives here once, the exchange
+//! that asks for it in [`crate::exchange`], and [`crate::h2`] and [`crate::h3`] are what is
+//! left of each protocol after both are taken out: an adapter to somebody else's parser.
 
 use std::future::Future;
+use std::io;
 use std::net::SocketAddr;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -119,16 +120,12 @@ pub(crate) struct Rendered<'a> {
 /// and nothing unifies them, while every question this module asks a message is the same
 /// on all of them. One trait rather than the same framing decision written four times: the
 /// copies are renderings that can come to disagree, and the whole point of the rendering
-/// is that a filter sees one thing.
-pub(crate) trait Incoming {
-    /// Whatever the underlying crate says went wrong. Never inspected here — the caller
-    /// owns the protocol and its errors, this module owns the framing.
-    type Error;
-
-    fn data(&mut self) -> impl Future<Output = Result<Option<Bytes>, Self::Error>> + Send;
-    fn trailers(
-        &mut self,
-    ) -> impl Future<Output = Result<Option<http::HeaderMap>, Self::Error>> + Send;
+/// is that a filter sees one thing. Their errors are `io::Error`s by the time they get
+/// here, on this trait and the ones below: nothing on this side of a crate tells one of its
+/// errors from another, and all that is ever done with one is to say it.
+pub(crate) trait Incoming: Send {
+    fn data(&mut self) -> impl Future<Output = io::Result<Option<Bytes>>> + Send;
+    fn trailers(&mut self) -> impl Future<Output = io::Result<Option<http::HeaderMap>>> + Send;
 
     /// Give back the window one piece took, once it has been forwarded and not before.
     ///
@@ -137,8 +134,7 @@ pub(crate) trait Incoming {
     /// this process buying memory for whichever side is faster, while never releasing
     /// stalls the stream after its first window. Everything else frames its own flow and
     /// answers with the default.
-    fn release(&mut self, taken: usize) -> Result<(), Self::Error> {
-        let _ = taken;
+    fn release(&mut self, _taken: usize) -> io::Result<()> {
         Ok(())
     }
 
@@ -159,21 +155,17 @@ pub(crate) trait Incoming {
 /// The mirror of [`Incoming`], and it exists for the same reason one level further out:
 /// what leaves this engine towards the service used to be, always, the protocol the
 /// client arrived in — so the sending half could be written against one crate's concrete
-/// types. It is a choice now (`FGEX_PROXY_UPSTREAM`), because a service that speaks
-/// HTTP/1.1 can be put behind an HTTP/3 edge, and the alternative to this trait was a
-/// second copy of the orchestration in [`crate::h3`] — request in one direction, answer
-/// in the other, framing decided on both — which is the drift this module exists to
-/// prevent, one level down.
+/// types. It is each address's choice now ([`crate::proxy::Onward`]), because a service
+/// that speaks HTTP/1.1 can be put behind an HTTP/2 or an HTTP/3 edge.
 ///
 /// Note what is *not* here: nothing about rendering. The bytes a filter sees are built by
 /// this module whatever the service turns out to speak, so an implementation of this
 /// trait only has to know how to put a head, a body and a trailer section on the wire.
 pub(crate) trait Outbound: Send {
-    type Error: std::error::Error + Send + Sync + 'static;
     /// Where this exchange's body is written.
-    type Body: OutboundBody<Error = Self::Error> + Send;
+    type Body: OutboundBody;
     /// Where its answer comes back.
-    type Answer: Answer<Error = Self::Error> + Send;
+    type Answer: Answer;
 
     /// Send the head, and take the two halves the rest of the exchange runs on.
     ///
@@ -187,32 +179,58 @@ pub(crate) trait Outbound: Send {
         &mut self,
         request: http::Request<()>,
         ends_it: bool,
-    ) -> impl Future<Output = Result<(Self::Body, Self::Answer), Self::Error>> + Send;
+    ) -> impl Future<Output = io::Result<(Self::Body, Self::Answer)>> + Send;
 }
 
-/// The body of a message on its way to the service.
+/// The body of a message on its way to whichever end it is for.
 ///
 /// Imperative rather than a stream handed over whole, because that is the shape both ends
 /// of this already have: the chain judges one piece at a time and forwards what it
 /// accepts, so a piece is written when it is allowed and not before.
 pub(crate) trait OutboundBody: Send {
-    type Error;
-
-    fn data(&mut self, chunk: Bytes) -> impl Future<Output = Result<(), Self::Error>> + Send;
-    fn trailers(
-        &mut self,
-        trailers: http::HeaderMap,
-    ) -> impl Future<Output = Result<(), Self::Error>> + Send;
+    fn data(&mut self, chunk: Bytes) -> impl Future<Output = io::Result<()>> + Send;
+    fn trailers(&mut self, trailers: http::HeaderMap) -> impl Future<Output = io::Result<()>> + Send;
     /// No more of it is coming. Separate from dropping, because on some protocols the
-    /// end of a message is a frame and not the absence of one.
-    fn finish(&mut self) -> impl Future<Output = Result<(), Self::Error>> + Send;
+    /// end of a message is a frame and not the absence of one. Harmless after a head that
+    /// already was the whole message, or after a trailer section, which ends it too.
+    fn finish(&mut self) -> impl Future<Output = io::Result<()>> + Send;
+    /// Resolves once the far end no longer wants the rest, and never before. Dropped and
+    /// asked again between pieces, so it must lose nothing by that.
+    fn abandoned(&mut self) -> impl Future<Output = ()> + Send;
+}
+
+/// Where the client's answer goes.
+///
+/// The client half of [`Outbound`]: a request stream that has been read and not answered.
+pub(crate) trait Reply: Send {
+    type Body: OutboundBody;
+
+    /// Send the answer's head, and take the half its body is written to. `ends_it` is
+    /// [`Outbound::open`]'s.
+    fn send(
+        self,
+        response: http::Response<()>,
+        ends_it: bool,
+    ) -> impl Future<Output = io::Result<Self::Body>> + Send;
+    /// End the stream without an answer.
+    fn turn_away(&mut self, why: Unfit);
+    /// Resolves once the client no longer wants an answer: it gave up on the stream, or it
+    /// is gone.
+    fn abandoned(&mut self) -> impl Future<Output = ()> + Send;
+}
+
+/// Why a stream is ended without being carried. Each protocol has its own codes for these.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Unfit {
+    /// A `CONNECT`: opaque bytes, with no message in them to show a filter.
+    Tunnel,
+    /// Something the protocol itself calls malformed.
+    Malformed,
 }
 
 /// The service's answer: its head first, then the body every [`Incoming`] gives.
-pub(crate) trait Answer: Incoming + Send {
-    fn response(
-        &mut self,
-    ) -> impl Future<Output = Result<http::Response<()>, <Self as Incoming>::Error>> + Send;
+pub(crate) trait Answer: Incoming {
+    fn response(&mut self) -> impl Future<Output = io::Result<http::Response<()>>> + Send;
 }
 
 /// What has to be known before a message's head can be rendered, and no more than that.
@@ -227,10 +245,10 @@ pub(crate) trait Answer: Incoming + Send {
 /// `Some(trailers)` in the third slot means the body stream is finished and its trailer
 /// section has already been taken; the caller must not read either again.
 #[allow(clippy::type_complexity)]
-pub(crate) async fn head_framing<B: Incoming + Send>(
+pub(crate) async fn head_framing<B: Incoming>(
     body: &mut B,
     headers: &http::HeaderMap,
-) -> Result<(Framing, Option<Bytes>, Option<Option<http::HeaderMap>>), B::Error> {
+) -> io::Result<(Framing, Option<Bytes>, Option<Option<http::HeaderMap>>)> {
     // A declared length frames the body by itself, so there is nothing to wait for and
     // nothing a later frame could change. This is also what keeps an upload that the
     // service answers early — a `413`, a redirect, a refusal — moving in both directions.
@@ -398,6 +416,30 @@ pub(crate) fn connection_specific(headers: &http::HeaderMap) -> Option<String> {
     None
 }
 
+/// Put a cookie sent in pieces back together.
+///
+/// HTTP/2 and HTTP/3 let a client split `cookie` into one header per crumb, because it
+/// compresses better — every browser does — and say the crumbs become one header again,
+/// joined with `; `, before anything that is not HTTP/2 or HTTP/3 sees them (RFC 9113
+/// §8.2.3, RFC 9114 §4.2.1). They were shown to the chain, and sent to an HTTP/1.1 service,
+/// as several `cookie` lines: a pattern written across two cookies matched over HTTP/1.1
+/// and not here, a filter reading the header got a list instead of a string, and a service
+/// that reads the first line alone lost the session.
+pub(crate) fn join_cookies(headers: &mut http::HeaderMap) {
+    let crumbs: Vec<&[u8]> = headers
+        .get_all(http::header::COOKIE)
+        .iter()
+        .map(http::HeaderValue::as_bytes)
+        .collect();
+    if crumbs.len() < 2 {
+        return;
+    }
+    // Pieces of valid values and a separator are a valid value, so this cannot fail.
+    if let Ok(whole) = http::HeaderValue::from_bytes(&crumbs.join(&b"; "[..])) {
+        headers.insert(http::header::COOKIE, whole);
+    }
+}
+
 /// Take out of an HTTP/1.1 answer what belongs to that connection, before it goes on in
 /// a version that forbids it.
 ///
@@ -530,6 +572,18 @@ mod tests {
     fn two_authorities_that_disagree_are_malformed() {
         assert!(conflicting_authority(&request(Some("admin.internal"), &["public.example"])).is_some());
         assert!(conflicting_authority(&request(None, &["a.example", "b.example"])).is_some());
+    }
+
+    #[test]
+    fn a_cookie_sent_in_crumbs_is_one_header_again() {
+        let mut headers = http::HeaderMap::new();
+        headers.append("cookie", "a=1".parse().unwrap());
+        headers.append("x-other", "kept".parse().unwrap());
+        headers.append("cookie", "b=2; c=3".parse().unwrap());
+        super::join_cookies(&mut headers);
+        let cookies: Vec<_> = headers.get_all("cookie").iter().collect();
+        assert_eq!(cookies, ["a=1; b=2; c=3"]);
+        assert_eq!(headers["x-other"], "kept");
     }
 
     #[test]

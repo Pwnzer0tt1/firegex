@@ -51,8 +51,8 @@ The **⚙ button on an address** opens the options that apply to that service:
 | **Hand it to your proxy at** | your-own-proxy layer | Where your proxy listens for this address |
 
 Whatever you set appears as a tag under the address; click the tag to change it. Every
-option can be edited later from the pencil on the service page. Editing an address
-reroutes only that address, and if the edit is refused, nothing changes.
+option can be edited later in the service's **Settings**, where its addresses are. Editing
+an address reroutes only that address, and if the edit is refused, nothing changes.
 
 **An address is a way in.** To reach a cleartext service on `:80` over TLS on `:443` too,
 add a second address `:443` that points at `:80`. Don't add `443` as an option on the
@@ -76,8 +76,8 @@ certificate; only firegex holds one.
 
 ## Protocol
 
-One choice per service, asked in the form as *Is the traffic encrypted?* and then
-*which protocol?*:
+One choice per service. A lock in the form marks what is always decrypted, and so asks for
+a certificate:
 
 | | Pick it for | Filters are shown | Needs |
 |---|---|---|---|
@@ -103,7 +103,7 @@ proxy is actually faster.
 |---|---|---|
 | Unit of work | a connection | a packet |
 | Client address | kept: dials your service from the client's IP (not its source port) | kept: the real packets |
-| Reassembly | the kernel's | userspace (libtins) |
+| Reassembly | the kernel's | userspace |
 | If a filter dies | the engine fails open (hand-built) | **the kernel keeps forwarding** |
 | Cost | terminating each connection once | a userspace round trip per packet, per filter |
 | Throughput ([how](../tests/bench/README.md#performance)) | **4035 MB/s** at 1 thread, **13 984** at 8 | 1820 at 1 thread, 2956 at 8 |
@@ -137,6 +137,17 @@ Packets are lifted to userspace and a verdict is handed back; nothing is termina
 filter panics, hangs or crashes, **the kernel keeps forwarding**. The service sees the
 original packets. Connections already open when a service starts or a filter is added are
 inspected from their next packet.
+
+The service only gets bytes the filters have read. A client that crafts its own packets —
+overlapping or fake retransmissions, resets that don't reset, segments out of order — is
+left with a connection that stalls. Two side effects on normal traffic: TCP urgent data
+arrives inline, and TCP Fast Open falls back to a normal handshake.
+
+Two limits:
+
+- **An hour of silence.** After that a connection is read as if it were new, so a pattern
+  split across the pause isn't matched.
+- **A full queue with fail-open on.** The kernel lets those packets through unread.
 
 The costs are a userspace round trip per packet, userspace reassembly, and one process per
 filter in the chain.
@@ -386,9 +397,9 @@ Each service page has a live log showing:
 - engine health: a filter skipped after missing its deadline, a refused ruleset, a
   restart.
 
-Warnings and errors also pop up as a notification anywhere in the interface (one per
-service every 20 s), and the service row shows a badge for an hour. Clearing the log
-dismisses it. The log is bounded, so a flood of blocks can't take anything down.
+The latest warning or error of each service also shows for an hour at the bottom of every
+page and as a badge on the service row, and stays listed under the bell after that.
+Clearing the log dismisses it. The log is bounded, so a flood of blocks can't take anything down.
 
 ## Editing while it runs
 

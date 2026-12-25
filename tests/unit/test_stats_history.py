@@ -174,6 +174,21 @@ def test_a_wider_step_sums_the_minutes_inside_it(db):
     assert sum(win["series"][FILTER]) == 5
 
 
+def test_the_bars_add_up_to_the_totals_beside_them(db):
+    """A bar wider than a minute can begin before the range does. What it holds from before
+    was in the chart and in none of the totals; and past the last bar there used to be
+    another, for minutes that had not happened yet."""
+    minute, step = stats.BUCKET_SECONDS, 5 * stats.BUCKET_SECONDS
+    edge = stats.bucket_of() // step * step
+    start, end = edge - 7 * minute, edge + 2 * minute
+    for when in (start - minute, start, edge, end):
+        stats.record(SERVICE, FILTER, "rx", when=when)
+    win = stats.window(db, SERVICE, start, end, want=step)
+    assert win["edges"] == [edge - 2 * step, edge - step, edge]
+    assert win["series"] == {FILTER: [1, 0, 2]}
+    assert stats.totals(db, SERVICE, start, end) == {"rx": 3}
+
+
 def test_a_window_asked_for_backwards_is_answered_forwards(db):
     now = stats.bucket_of()
     start = now - 2 * stats.BUCKET_SECONDS

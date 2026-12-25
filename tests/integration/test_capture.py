@@ -15,7 +15,8 @@ import subprocess
 
 import pytest
 
-from integration.conftest import start_and_settle
+from integration.conftest import Layer, start_and_settle
+from helpers.capture import needs_capture
 from helpers.tls_helpers import capture_device_present, capture_on, tls_connect_send_recv
 
 pytestmark = [pytest.mark.instance, pytest.mark.root]
@@ -44,9 +45,8 @@ def test_the_capture_interface_is_up_for_a_tool_to_be_pointed_at(needs_the_devic
     assert "UP" in shown.stdout, shown.stdout
 
 
+@needs_capture
 def test_the_decrypted_stream_reaches_it(api, protected, certificate):
-    from integration.conftest import Layer
-
     layer = Layer("proxy", tls=True)
     service_id, _, port = protected(layer, name="capture")
     start_and_settle(api, service_id)

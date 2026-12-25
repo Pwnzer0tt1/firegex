@@ -1,13 +1,8 @@
 //! TLS, terminated by the engine itself.
 //!
-//! The TLS module does this with nginx today: one listener terminates the public
-//! connection and forwards plaintext to a second loopback port, which re-encrypts and
-//! forwards to the real service. A filter engine attaches to the leg in between. It
-//! works, and it costs an nginx config generated per stream, a pair of ports derived
-//! from a hash, and one hop where the traffic is in the clear.
-//!
-//! Terminating here removes all three: the engine decrypts, the rules see plaintext
-//! that never leaves the process, and it re-encrypts on the way out.
+//! The engine decrypts, the rules see plaintext that never leaves the process, and it
+//! re-encrypts on the way out — so a TLS service needs no port of its own, no second
+//! process, and no leg anywhere in the clear.
 
 use std::io;
 use std::sync::Arc;
@@ -15,7 +10,7 @@ use std::sync::Arc;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
 use rustls::{ClientConfig, DigitallySignedStruct, ServerConfig, SignatureScheme};
-use tokio_rustls::{TlsAcceptor, TlsConnector};
+use tokio_rustls::TlsConnector;
 
 /// Certificate and key for the connection the engine terminates.
 pub fn server_config(cert_pem: &str, key_pem: &str) -> Result<Arc<ServerConfig>, String> {
@@ -38,11 +33,10 @@ pub fn server_config(cert_pem: &str, key_pem: &str) -> Result<Arc<ServerConfig>,
 
 /// Accepts whatever the protected service presents.
 ///
-/// This mirrors nginx's `proxy_ssl_verify off`, which is what the TLS module already
-/// configures, and it is the right call here rather than laziness: the service being
-/// protected is on the other side of a loopback or a private link, it is the thing
-/// firegex is defending, and in a competition it is invariably self-signed. Verifying
-/// it would only ever refuse to protect it.
+/// The right call here rather than laziness: the service being protected is on the other
+/// side of a loopback or a private link, it is the thing firegex is defending, and in a
+/// competition it is invariably self-signed. Verifying it would only ever refuse to
+/// protect it.
 #[derive(Debug)]
 struct AcceptAnyServer(Arc<rustls::crypto::CryptoProvider>);
 
@@ -165,10 +159,6 @@ pub fn answering_with(config: &Arc<ServerConfig>, agreed: Option<&[u8]>) -> Arc<
         }
         None => Arc::clone(config),
     }
-}
-
-pub fn acceptor(config: Arc<ServerConfig>) -> TlsAcceptor {
-    TlsAcceptor::from(config)
 }
 
 pub fn connector(config: Arc<ClientConfig>) -> TlsConnector {

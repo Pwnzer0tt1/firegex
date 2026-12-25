@@ -18,9 +18,9 @@ from fastapi import HTTPException
 
 from routers.services import (AddressForm, _address_edge, _address_target,
                               _address_under, _address_upstream, _check_tls_material,
-                              _decoded_pattern, _hijack_ip, _hijack_port,
-                              _refuse_encrypted_without_certificate, describe_error,
-                              needs_a_stream, needs_certificate, upstream_applies)
+                              _decoded_pattern, _encoded_pattern, _hijack_endpoint,
+                              _require_certificate, describe_error, needs_a_stream,
+                              needs_certificate, upstream_applies)
 from modules.services.models import L4, TRANSPORT, UPSTREAM, Address, Service
 
 
@@ -165,24 +165,32 @@ def test_a_handoff_endpoint_is_resolved_when_the_row_is_written():
     same loopback port, which is exactly the collision that index was added for. The
     return rule tells two hand-offs apart by address and port; it could not.
     """
-    assert _hijack_ip(TRANSPORT.EXTERNAL, "10.0.0.1/32", form(proxy_port=8080)) == "127.0.0.1"
-    assert _hijack_ip(TRANSPORT.EXTERNAL, "fd00::1/128", form(proxy_port=8080)) == "::1"
+    assert _hijack_endpoint(TRANSPORT.EXTERNAL, "10.0.0.1/32",
+                            form(proxy_port=8080)) == ("127.0.0.1", 8080)
+    assert _hijack_endpoint(TRANSPORT.EXTERNAL, "fd00::1/128",
+                            form(proxy_port=8080)) == ("::1", 8080)
+
+
+def test_a_handoff_needs_an_address_and_the_port_of_the_proxy():
+    assert "port that proxy listens on" in refusal(
+        _hijack_endpoint, TRANSPORT.EXTERNAL, "10.0.0.1/32", form(proxy_ip="127.0.0.1"))
+    assert "concrete IP address" in refusal(
+        _hijack_endpoint, TRANSPORT.EXTERNAL, "eth0", form(proxy_port=8080))
 
 
 def test_a_stated_endpoint_is_kept():
-    assert _hijack_ip(TRANSPORT.EXTERNAL, "10.0.0.1/32",
-                      form(proxy_ip="192.168.1.5", proxy_port=8080)) == "192.168.1.5"
+    assert _hijack_endpoint(
+        TRANSPORT.EXTERNAL, "10.0.0.1/32",
+        form(proxy_ip="192.168.1.5", proxy_port=8080)) == ("192.168.1.5", 8080)
 
 
 def test_nothing_else_has_an_endpoint():
     """A value on a layer that hands nothing off would be a setting that does nothing —
     and one that still sat in the unique index, able to refuse a real hand-off its port."""
-    assert _hijack_ip(TRANSPORT.PROXY, "10.0.0.1/32", form()) is None
-    assert _hijack_ip(TRANSPORT.NFQUEUE, "10.0.0.1/32", form()) is None
-    assert _hijack_ip(TRANSPORT.PROXY, "10.0.0.1/32",
-                      form(proxy_ip="127.0.0.1", proxy_port=8080)) is None
-    assert _hijack_port(TRANSPORT.PROXY, form(proxy_port=8080)) is None
-    assert _hijack_port(TRANSPORT.EXTERNAL, form(proxy_port=8080)) == 8080
+    for transport in (TRANSPORT.PROXY, TRANSPORT.NFQUEUE):
+        assert _hijack_endpoint(transport, "10.0.0.1/32", form()) == (None, None)
+        assert _hijack_endpoint(transport, "10.0.0.1/32",
+                                form(proxy_ip="127.0.0.1", proxy_port=8080)) == (None, None)
 
 
 # --- the TLS material ---------------------------------------------------------
@@ -237,6 +245,11 @@ def test_an_empty_pattern_is_refused_at_the_door():
 
 def test_a_pattern_is_bytes_and_may_be_any_of_them():
     assert _decoded_pattern(base64.b64encode(b"\xc3\xa8FLAG").decode()).endswith("FLAG")
+    # One that is not text is written the way a pattern says it, and stored that way: it
+    # was checked as U+FFFD, matched as itself on one layer and as U+FFFD on the other.
+    said = _decoded_pattern(base64.b64encode(b"\xffFLAG").decode())
+    assert said == "\\xffFLAG"
+    assert _decoded_pattern(_encoded_pattern(said)) == said
 
 
 # --- models a datagram cannot carry ------------------------------------------
@@ -315,14 +328,15 @@ def test_the_index_name_is_still_understood_if_it_is_ever_reported():
 def test_an_endpoint_is_one_address_in_the_family_of_what_it_stands_in_for():
     """Stored as typed, a mistyped endpoint was a service that would not start, with the
     reason in its log instead of in the answer to the request that caused it."""
-    assert "one IP address" in refusal(_hijack_ip, TRANSPORT.EXTERNAL, "10.0.0.1/32",
-                                       form(proxy_ip="not-an-ip", proxy_port=8080))
-    assert "one IP address" in refusal(_hijack_ip, TRANSPORT.EXTERNAL, "10.0.0.1/32",
-                                       form(proxy_ip="10.0.0.0/24", proxy_port=8080))
-    assert "same family" in refusal(_hijack_ip, TRANSPORT.EXTERNAL, "10.0.0.1/32",
-                                    form(proxy_ip="::1", proxy_port=8080))
-    assert _hijack_ip(TRANSPORT.EXTERNAL, "10.0.0.1/32",
-                      form(proxy_ip=" 127.0.0.2 ", proxy_port=8080)) == "127.0.0.2"
+    def said(proxy_ip):
+        return refusal(_hijack_endpoint, TRANSPORT.EXTERNAL, "10.0.0.1/32",
+                       form(proxy_ip=proxy_ip, proxy_port=8080))
+
+    assert "one IP address" in said("not-an-ip")
+    assert "one IP address" in said("10.0.0.0/24")
+    assert "same family" in said("::1")
+    assert _hijack_endpoint(TRANSPORT.EXTERNAL, "10.0.0.1/32",
+                            form(proxy_ip=" 127.0.0.2 ", proxy_port=8080)) == ("127.0.0.2", 8080)
 
 
 # --- when a certificate is needed --------------------------------------------
@@ -347,7 +361,7 @@ def test_tls_and_quic_always_need_one():
     assert needs_certificate(L4.QUIC, [])
 
 
-def test_the_model_and_the_router_ask_the_same_question():
+def test_a_service_asks_it_of_its_own_addresses():
     def svc(proto, edges, cert=None):
         return Service(service_id="s", status="stop", name="n", proto=proto,
                        transport=TRANSPORT.PROXY, tls_cert=cert, tls_key=cert,
@@ -364,12 +378,11 @@ def test_the_model_and_the_router_ask_the_same_question():
 
 
 def test_an_encrypted_address_on_a_web_service_without_one_is_refused():
-    bare = {"proto": L4.HTTP, "tls_cert": None, "tls_key": None}
-    held = {"proto": L4.HTTP, "tls_cert": "c", "tls_key": "k"}
-    assert "certificate" in refusal(_refuse_encrypted_without_certificate, bare, L4.TLS)
-    assert "HTTP/3" in refusal(_refuse_encrypted_without_certificate, bare, L4.QUIC)
-    _refuse_encrypted_without_certificate(bare, L4.TCP)
-    _refuse_encrypted_without_certificate(held, L4.QUIC)
-    # Not this check's business: a TLS service carries its own requirement.
-    _refuse_encrypted_without_certificate({"proto": L4.TLS, "tls_cert": None,
-                                           "tls_key": None}, L4.TLS)
+    assert "A certificate and a private key are needed" in refusal(
+        _require_certificate, L4.HTTP, [L4.TCP, L4.TLS], None, None)
+    assert "A private key is needed" in refusal(
+        _require_certificate, L4.HTTP, [L4.QUIC], "c", "  ")
+    assert "a TLS service is decrypted here" in refusal(
+        _require_certificate, L4.TLS, [], None, "k")
+    _require_certificate(L4.HTTP, [L4.TCP], None, None)
+    _require_certificate(L4.HTTP, [L4.QUIC], "c", "k")

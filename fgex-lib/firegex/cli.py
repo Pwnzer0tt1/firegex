@@ -19,23 +19,20 @@ app = typer.Typer(
     context_settings={"help_option_names": ["-h", "--help"]}
 )
 
-def close_cli(code:int=1):
+def close_cli(code: int = 1):
     raise Exit(code)
 
 DEV_MODE = __version__ == "0.0.0"
 
 def test_connection(host, port, use_ipv6=False):
     family = socket.AF_INET6 if use_ipv6 else socket.AF_INET
-    sock = socket.socket(family, socket.SOCK_STREAM)
-    
-    try:
+    with socket.socket(family, socket.SOCK_STREAM) as sock:
         sock.settimeout(3)
-        sock.connect((host, port))
-        return True
-    except Exception:
-        return False
-    finally:
-        sock.close()
+        try:
+            sock.connect((host, port))
+            return True
+        except OSError:
+            return False
 
 @app.command("pyfilters", help="Run your Python filters against a real service, locally")
 def pyfilters(
@@ -82,11 +79,11 @@ def _load_ruleset(path: str):
     try:
         with open(path) as f:
             raw = json.load(f)
-    except json.JSONDecodeError as e:
+    except ValueError as e:
         print(f"[bold red]{escape(path)} is not valid JSON: {escape(str(e))}[/]")
         close_cli()
-    if not isinstance(raw, list):
-        print("[bold red]A ruleset is a list of rules[/]")
+    if not isinstance(raw, list) or not all(isinstance(item, dict) for item in raw):
+        print("[bold red]A ruleset is a list of rules, each an object[/]")
         close_cli()
 
     rules = []
@@ -94,7 +91,11 @@ def _load_ruleset(path: str):
     for index, item in enumerate(raw):
         try:
             rule = Rule.from_dict(item)
-        except (KeyError, ValueError) as e:
+        except KeyError:
+            print(f"[bold red]rule {index} has no pattern[/]")
+            broken = True
+            continue
+        except ValueError as e:
             print(f"[bold red]rule {index} is malformed: {escape(str(e))}[/]")
             broken = True
             continue
@@ -198,14 +199,14 @@ def regex_proxy(
     run_regex_simulation(ruleset, address, port, from_address, from_port, ipv6)
 
 
-def version_callback(verison: bool):
-    if verison:
+def version_callback(asked: bool):
+    if asked:
         print(__version__, "Development Mode" if DEV_MODE else "Release")
         raise typer.Exit()
 
 @app.callback()
 def main(
-    verison: bool = typer.Option(False, "--version", "-v", help="Show the version of the client", callback=version_callback),
+    version: bool = typer.Option(False, "--version", "-v", help="Show the version of the client", callback=version_callback),
 ):
     pass
 

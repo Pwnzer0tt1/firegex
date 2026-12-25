@@ -34,6 +34,10 @@ from utils import (
     ip_family,
     ip_parse,
     is_ip_parse,
+    nft_field,
+    nft_match,
+    nft_meta,
+    nft_set,
     nftables_int_to_json,
 )
 
@@ -50,6 +54,16 @@ QUEUE_MARK_OUTPUT = 0x1338
 #: growing except that every position costs two chains whether or not anyone uses it.
 MAX_CHAIN_POSITIONS = 8
 
+#: The largest segment the two ends of a queued connection may agree on.
+#:
+#: The kernel hands a packet to userspace in a netlink attribute, which carries 65531 bytes,
+#: and over loopback a full segment makes a packet of 65535. Four bytes short of a packet is
+#: not a packet that can be inspected, so every full segment met the service's fail-open
+#: policy instead of its filters: with it on, whatever a large write carried went through
+#: unread, and with it off the connection stalled. No other link comes near this size. Room
+#: is left for both headers, their options included, and an IPv6 extension header.
+MAX_SEGMENT = 65400
+
 #: Where the NFQUEUE layer meets a connection this host opened to one of its own addresses
 #: that somebody rewrote on the way — a port a container runtime publishes. Docker's DNAT
 #: for this host's own traffic sits in `nat OUTPUT` at `dstnat` (-100) and sends it out
@@ -57,7 +71,7 @@ MAX_CHAIN_POSITIONS = 8
 #: chains are, and neither does the container's answer: it arrives for a local socket
 #: and goes to `input`. These run after that rewrite on the way out and before it is
 #: undone on the way in (`srcnat`, 100), so both halves show the container's address and
-#: a stream follower sees one stream.
+#: the filters see one connection.
 LOCAL_QUEUE_PRIORITY = -90
 
 #: Where the proxy layer's redirect sits in the prerouting and output hooks.
@@ -97,7 +111,7 @@ PROXY_ROUTE_TABLE = 1339
 PROXY_SELF_MARK = 0x133A
 
 
-def resolve_target(srv: Service, addr: Address) -> tuple[str, int] | None:
+def resolve_target(addr: Address) -> tuple[str, int]:
     """Where one address's rules should point: at the address itself.
 
     This is the address the **world knocks on**, which is what a rule has to match, and
@@ -106,22 +120,11 @@ def resolve_target(srv: Service, addr: Address) -> tuple[str, int] | None:
     return the other quietly redirected the service's own port twice and left the
     published one unprotected, which is a service that looks configured and answers
     nothing.
-
-    It used to be somewhere else for a TLS service. nginx terminated the connection on
-    one derived loopback port and re-encrypted from a second, and the rules were pointed
-    at the plaintext leg in between — which is why protecting one address cost two ports
-    chosen by hashing `ip:port`, and why those ports could collide with something real.
-    The engine terminates TLS itself now, so there is no leg to point at and no port to
-    choose: the ciphertext arrives at the address the world dials, and is decrypted
-    inside the process that filters it.
-
-    The return type keeps its `None`, because a caller that installs nothing is still
-    the right answer for an address that cannot be resolved.
     """
     return addr.ip_int, addr.port
 
 
-def service_at(srv: Service, addr: Address) -> tuple[str, int] | None:
+def service_at(addr: Address) -> tuple[str, int]:
     """Where the service reached through one address actually is.
 
     The address itself, unless that address is a **publication**: one daemon answering
@@ -292,10 +295,7 @@ class InstalledRule:
         # from the service's: `tls` is TCP on the wire.
         if self.proto != str(addr.proto):
             return False
-        target = resolve_target(srv, addr)
-        if target is None:
-            return False
-        target_ip, target_port = target
+        target_ip, target_port = resolve_target(addr)
         if self._is(target_ip, target_port):
             return True
         # The return leg of an external hand-off matches the operator's proxy, not the
@@ -313,20 +313,31 @@ class InstalledRule:
         return any(self.matches(srv, addr) for addr in addresses)
 
 
+TABLE = {"family": "inet", "table": NFTableManager.table_name}
+
+
 def _chain(name: str, ctype: str, hook: str, prio: int) -> dict:
-    return {
-        "add": {
-            "chain": {
-                "family": "inet",
-                "table": FiregexTables.table_name,
-                "name": name,
-                "type": ctype,
-                "hook": hook,
-                "prio": prio,
-                "policy": "accept",
-            }
-        }
-    }
+    return {"add": {"chain": {**TABLE, "name": name, "type": ctype, "hook": hook,
+                              "prio": prio, "policy": "accept"}}}
+
+
+def _rule(chain: str, expr: list, insert: bool = False, comment: str | None = None) -> dict:
+    return {"insert" if insert else "add": {"rule": {
+        **TABLE, "chain": chain, "expr": expr,
+        **({"comment": comment} if comment else {}),
+    }}}
+
+
+MARK = nft_meta("mark")
+CT_MARK = {"ct": {"key": "mark"}}
+ACCEPT = {"accept": None}
+#: Part of a connection whose destination somebody rewrote on its way here.
+REWRITTEN = nft_match({"ct": {"key": "status"}}, "dnat", "in")
+
+
+def _going(direction: str) -> dict:
+    """The side of its connection a packet is on: `original` or `reply`."""
+    return nft_match({"ct": {"key": "direction"}}, direction)
 
 
 class FiregexTables(NFTableManager):
@@ -396,26 +407,11 @@ class FiregexTables(NFTableManager):
                 # one of the engine's transparent sockets is a reply to a connection
                 # it opened while impersonating a client, and has to be delivered
                 # locally rather than forwarded on towards that client.
-                {
-                    "add": {
-                        "rule": {
-                            "family": "inet",
-                            "table": self.table_name,
-                            "chain": self.divert_chain,
-                            "expr": [
-                                {
-                                    "match": {
-                                        "op": "==",
-                                        "left": {"socket": {"key": "transparent"}},
-                                        "right": 1,
-                                    }
-                                },
-                                {"mangle": {"key": {"meta": {"key": "mark"}}, "value": PROXY_MARK}},
-                                {"accept": None},
-                            ],
-                        }
-                    }
-                },
+                _rule(self.divert_chain, [
+                    nft_match({"socket": {"key": "transparent"}}, 1),
+                    nft_set(MARK, PROXY_MARK),
+                    ACCEPT,
+                ]),
                 # The same, for a reply the socket lookup cannot place: one to a connection
                 # the engine opened towards an address somebody rewrote — a port a container
                 # runtime publishes, above all. The engine dials the published address as
@@ -426,33 +422,12 @@ class FiregexTables(NFTableManager):
                 # through the proxy layer only after the dial timed out and was retried as
                 # this host — slowly, and with the client's address lost. Conntrack still
                 # knows whose connection it is, by the mark `fgex_route` copied onto it.
-                {
-                    "add": {
-                        "rule": {
-                            "family": "inet",
-                            "table": self.table_name,
-                            "chain": self.divert_chain,
-                            "expr": [
-                                {
-                                    "match": {
-                                        "op": "==",
-                                        "left": {"ct": {"key": "direction"}},
-                                        "right": "reply",
-                                    }
-                                },
-                                {
-                                    "match": {
-                                        "op": "==",
-                                        "left": {"ct": {"key": "mark"}},
-                                        "right": PROXY_SELF_MARK,
-                                    }
-                                },
-                                {"mangle": {"key": {"meta": {"key": "mark"}}, "value": PROXY_MARK}},
-                                {"accept": None},
-                            ],
-                        }
-                    }
-                },
+                _rule(self.divert_chain, [
+                    _going("reply"),
+                    nft_match(CT_MARK, PROXY_SELF_MARK),
+                    nft_set(MARK, PROXY_MARK),
+                    ACCEPT,
+                ]),
                 _chain(self.nat_chain, "nat", "prerouting", NAT_PRIORITY),
                 # Locally generated traffic never reaches the nat prerouting hook, and
                 # a client on this host protecting a service on this host is exactly that.
@@ -471,76 +446,21 @@ class FiregexTables(NFTableManager):
                 # status; anything else aimed at one of these ports is dropped. Replies
                 # to the engine's transparent sockets are marked by `fgex_divert` and
                 # left alone, since a client's source port can be any number at all.
-                {
-                    "add": {
-                        "set": {
-                            "family": "inet",
-                            "table": self.table_name,
-                            "name": self.datapath_set,
-                            "type": ["inet_proto", "inet_service"],
-                        }
-                    }
-                },
+                {"add": {"set": {**TABLE, "name": self.datapath_set,
+                                 "type": ["inet_proto", "inet_service"]}}},
                 _chain(self.guard_chain, "filter", "input", 0),
-                {
-                    "add": {
-                        "rule": {
-                            "family": "inet",
-                            "table": self.table_name,
-                            "chain": self.guard_chain,
-                            "expr": [
-                                {
-                                    "match": {
-                                        "op": "!=",
-                                        "left": {"meta": {"key": "mark"}},
-                                        "right": PROXY_MARK,
-                                    }
-                                },
-                                {
-                                    "match": {
-                                        "op": "==",
-                                        "left": {"&": [{"ct": {"key": "status"}}, "dnat"]},
-                                        "right": 0,
-                                    }
-                                },
-                                {
-                                    "match": {
-                                        "op": "==",
-                                        "left": {"concat": [
-                                            {"meta": {"key": "l4proto"}},
-                                            {"payload": {"protocol": "th", "field": "dport"}},
-                                        ]},
-                                        "right": f"@{self.datapath_set}",
-                                    }
-                                },
-                                self.COUNTER,
-                                {"drop": None},
-                            ],
-                        }
-                    }
-                },
+                _rule(self.guard_chain, [
+                    nft_match(MARK, PROXY_MARK, "!="),
+                    nft_match({"&": [{"ct": {"key": "status"}}, "dnat"]}, 0),
+                    nft_match({"concat": [nft_meta("l4proto"), nft_field("th", "dport")]},
+                              f"@{self.datapath_set}"),
+                    self.COUNTER,
+                    {"drop": None},
+                ]),
                 # Installed once. A packet on the intercepted (redirected) connection
                 # is the engine answering a client and has to leave normally; a reply to
                 # the engine's own dial is marked home by the two rules after this one.
-                {
-                    "add": {
-                        "rule": {
-                            "family": "inet",
-                            "table": self.table_name,
-                            "chain": self.route_chain,
-                            "expr": [
-                                {
-                                    "match": {
-                                        "op": "in",
-                                        "left": {"ct": {"key": "status"}},
-                                        "right": "dnat",
-                                    }
-                                },
-                                {"accept": None},
-                            ],
-                        }
-                    }
-                },
+                _rule(self.route_chain, [REWRITTEN, ACCEPT]),
                 # **A reply to a connection the engine opened, from whatever port it
                 # comes — and nothing else.** A per-address rule used to do this, knowing
                 # the service by the address it is protected on. That is where the engine
@@ -552,53 +472,15 @@ class FiregexTables(NFTableManager):
                 # started, and brought those home to nobody. Conntrack knows who opened a
                 # connection: the engine's mark is copied onto it on the way out and read
                 # back off everything that answers it.
-                {
-                    "add": {
-                        "rule": {
-                            "family": "inet",
-                            "table": self.table_name,
-                            "chain": self.route_chain,
-                            "expr": [
-                                {
-                                    "match": {
-                                        "op": "==",
-                                        "left": {"meta": {"key": "mark"}},
-                                        "right": PROXY_SELF_MARK,
-                                    }
-                                },
-                                {"mangle": {"key": {"ct": {"key": "mark"}},
-                                            "value": PROXY_SELF_MARK}},
-                            ],
-                        }
-                    }
-                },
-                {
-                    "add": {
-                        "rule": {
-                            "family": "inet",
-                            "table": self.table_name,
-                            "chain": self.route_chain,
-                            "expr": [
-                                {
-                                    "match": {
-                                        "op": "==",
-                                        "left": {"ct": {"key": "direction"}},
-                                        "right": "reply",
-                                    }
-                                },
-                                {
-                                    "match": {
-                                        "op": "==",
-                                        "left": {"ct": {"key": "mark"}},
-                                        "right": PROXY_SELF_MARK,
-                                    }
-                                },
-                                {"mangle": {"key": {"meta": {"key": "mark"}},
-                                            "value": PROXY_MARK}},
-                            ],
-                        }
-                    }
-                },
+                _rule(self.route_chain, [
+                    nft_match(MARK, PROXY_SELF_MARK),
+                    nft_set(CT_MARK, PROXY_SELF_MARK),
+                ]),
+                _rule(self.route_chain, [
+                    _going("reply"),
+                    nft_match(CT_MARK, PROXY_SELF_MARK),
+                    nft_set(MARK, PROXY_MARK),
+                ]),
             ],
             # The whole table, which is firegex's alone. It used to be flushed chain by
             # chain in one batch, and nft refuses a batch outright if any object in it is
@@ -647,9 +529,7 @@ class FiregexTables(NFTableManager):
         deleted (`nft flush ruleset`, which is how a Debian `/etc/nftables.conf` begins)
         and one that was only emptied (`nft flush table`) both fail it.
         """
-        code, listed, _ = self.raw_cmd({"list": {"chain": {
-            "family": "inet", "table": self.table_name, "name": self.route_chain,
-        }}})
+        code, listed, _ = self.raw_cmd({"list": {"chain": {**TABLE, "name": self.route_chain}}})
         return code == 0 and any("rule" in item for item in listed["nftables"])
 
     def reset(self):
@@ -674,17 +554,8 @@ class FiregexTables(NFTableManager):
 
     # --- rule fragments -------------------------------------------------------
 
-    def _not_ours(self) -> list:
-        """Skip the connections the engine opened itself."""
-        return [
-            {
-                "match": {
-                    "op": "!=",
-                    "left": {"meta": {"key": "mark"}},
-                    "right": PROXY_SELF_MARK,
-                }
-            }
-        ]
+    #: Skips the connections the engine opened itself.
+    NOT_OURS = nft_match(MARK, PROXY_SELF_MARK, "!=")
 
     #: Counted by the kernel on the rules that intercept a service's traffic.
     #:
@@ -694,56 +565,19 @@ class FiregexTables(NFTableManager):
     #: block is a refused connection, so the two are never divided by one another.
     COUNTER = {"counter": {"packets": 0, "bytes": 0}}
 
-    def _match(self, ip: str, port: int, family: str, l4: str, addr: str, field: str) -> list:
-        if not is_ip_parse(ip):
-            iface_key = "iifname" if addr == "daddr" else "oifname"
-            return [
-                {
-                    "match": {
-                        "op": "==",
-                        "left": {"meta": {"key": iface_key}},
-                        "right": ip,
-                    }
-                },
-                {
-                    "match": {
-                        "op": "==",
-                        "left": {"payload": {"protocol": l4, "field": field}},
-                        "right": int(port),
-                    }
-                },
-            ]
-        return [
-            {
-                "match": {
-                    "op": "==",
-                    "left": {"payload": {"protocol": family, "field": addr}},
-                    "right": nftables_int_to_json(ip),
-                }
-            },
-            {
-                "match": {
-                    "op": "==",
-                    "left": {"payload": {"protocol": l4, "field": field}},
-                    "right": int(port),
-                }
-            },
-        ]
+    @staticmethod
+    def _towards(ip: str, port: int, l4: str) -> list:
+        """What is headed for `ip:port`, where `ip` may be the interface it arrives on."""
+        return [nft_match(nft_field(ip_family(ip), "daddr"), nftables_int_to_json(ip))
+                if is_ip_parse(ip) else nft_match(nft_meta("iifname"), ip),
+                nft_match(nft_field(l4, "dport"), int(port))]
 
-    def _rule(self, chain: str, expr: list, insert: bool = False,
-              comment: str | None = None) -> dict:
-        verb = "insert" if insert else "add"
-        return {
-            verb: {
-                "rule": {
-                    "family": "inet",
-                    "table": self.table_name,
-                    "chain": chain,
-                    "expr": expr,
-                    **({"comment": comment} if comment else {}),
-                }
-            }
-        }
+    @staticmethod
+    def _coming_from(ip: str, port: int, l4: str) -> list:
+        """What answers from `ip:port`, where `ip` may be the interface it leaves by."""
+        return [nft_match(nft_field(ip_family(ip), "saddr"), nftables_int_to_json(ip))
+                if is_ip_parse(ip) else nft_match(nft_meta("oifname"), ip),
+                nft_match(nft_field(l4, "sport"), int(port))]
 
     # --- installing -----------------------------------------------------------
 
@@ -765,18 +599,13 @@ class FiregexTables(NFTableManager):
             if any(rule.matches(srv, addr) for rule in installed):
                 continue  # already steered; nothing to do and nothing to duplicate
 
-            target = resolve_target(srv, addr)
-            if target is None:
-                continue
-            target_ip, target_port = target
-            is_iface = not is_ip_parse(target_ip)
-            family = "ip" if is_iface else ip_family(target_ip)
+            target_ip, target_port = resolve_target(addr)
             l4 = str(addr.proto)
 
             if srv.transport == TRANSPORT.NFQUEUE:
-                self._add_queue(srv, target_ip, target_port, family, l4, queue_nums or [])
+                self._add_queue(srv, target_ip, target_port, l4, queue_nums or [])
             elif srv.transport == TRANSPORT.EXTERNAL:
-                self._add_external(srv, addr, target_ip, target_port, family, l4)
+                self._add_external(addr, target_ip, target_port, l4)
             else:
                 # UDP is relayed by a socket of its own per address, so the rule points
                 # at that address's port rather than at the one shared TCP listener.
@@ -785,7 +614,7 @@ class FiregexTables(NFTableManager):
                     # Keyed by where the relay *sends* and what it speaks there, which is
                     # how the engine reported it: a published address and the service
                     # behind it are two ports, and the relay is filed under the second.
-                    service_ip, service_port = service_at(srv, addr)
+                    service_ip, service_port = service_at(addr)
                     key = udp_relay_slot(udp_relay_host(service_ip), service_port,
                                          UPSTREAM.env(addr.upstream))
                     port = (udp_ports or {}).get(key)
@@ -793,11 +622,10 @@ class FiregexTables(NFTableManager):
                         raise Exception(
                             f"the proxy transport has no UDP relay listening for {key}"
                         )
-                self._add_proxy(srv, target_ip, target_port, family, l4, port)
-                self._guard(srv, l4, port)
+                self._add_proxy(target_ip, target_port, l4, port)
+                self.guard({(l4, port)}, srv)
 
-    def _add_queue(self, srv: Service, ip: str, port: int, family: str, l4: str,
-                   queue_nums: list[int]):
+    def _add_queue(self, srv: Service, ip: str, port: int, l4: str, queue_nums: list[int]):
         """One rule pair per filter, each in the chain that runs at its position.
 
         A packet a filter accepts goes on to the next base chain in the same hook, so
@@ -810,6 +638,8 @@ class FiregexTables(NFTableManager):
             raise Exception(
                 f"the nfqueue transport chains at most {MAX_CHAIN_POSITIONS} filters"
             )
+        requests = self._towards(ip, port, l4)
+        answers = self._coming_from(ip, port, l4)
         cmds = []
         for position, queue_num in enumerate(queue_nums):
             # **`bypass` is the service's own fail-open policy, not a constant.** It tells
@@ -825,26 +655,25 @@ class FiregexTables(NFTableManager):
                 "num": str(queue_num),
                 **({"flags": ["bypass"]} if srv.fail_open else {}),
             }}
-            cmds.append(self._rule(
+            cmds.append(_rule(
                 self.queue_output_chain(position),
-                self._match(ip, port, family, l4, "saddr", "sport")
-                + [
-                    self.COUNTER,
-                    {"mangle": {"key": {"meta": {"key": "mark"}}, "value": QUEUE_MARK_OUTPUT}},
-                    queue,
-                ],
+                [*answers, self.COUNTER, nft_set(MARK, QUEUE_MARK_OUTPUT), queue],
                 insert=True,
             ))
-            cmds.append(self._rule(
+            cmds.append(_rule(
                 self.queue_input_chain(position),
-                self._match(ip, port, family, l4, "daddr", "dport")
-                + [
-                    self.COUNTER,
-                    {"mangle": {"key": {"meta": {"key": "mark"}}, "value": QUEUE_MARK_INPUT}},
-                    queue,
-                ],
+                [*requests, self.COUNTER, nft_set(MARK, QUEUE_MARK_INPUT), queue],
                 insert=True,
             ))
+            if position == 0 and l4 == "tcp":
+                # Inserted after the queue rule, so ahead of it. The kernel only ever
+                # lowers the option, and skips a handshake that does not carry it.
+                clamp = [
+                    nft_match(nft_field("tcp", "flags"), "syn", "in"),
+                    nft_set({"tcp option": {"name": "maxseg", "field": "size"}}, MAX_SEGMENT),
+                ]
+                cmds.append(_rule(self.queue_output_chain(0), answers + clamp, insert=True))
+                cmds.append(_rule(self.queue_input_chain(0), requests + clamp, insert=True))
             if not is_ip_parse(ip):
                 # A connection this host opens is not matched by interface, for the reason
                 # the proxy layer's output-hook rules give — and what these catch is one
@@ -857,48 +686,33 @@ class FiregexTables(NFTableManager):
             # Without these the request and the answer both went round every queue here,
             # and a payload the filter refuses from anywhere else reached the service
             # from this host untouched.
-            original = self._rewritten_to(ip, port, family, l4)
+            rewritten = self._rewritten_to(ip, port, l4)
             note = f"{ADDRESS_COMMENT}{l4} {int(port)} {ip}"
-            cmds.append(self._rule(
+            cmds.append(_rule(
                 self.queue_local_request_chain(position),
-                original + self._ct_direction("original") + [
-                    self.COUNTER,
-                    {"mangle": {"key": {"meta": {"key": "mark"}}, "value": QUEUE_MARK_INPUT}},
-                    queue,
-                ],
+                [*rewritten, _going("original"), self.COUNTER,
+                 nft_set(MARK, QUEUE_MARK_INPUT), queue],
                 insert=True, comment=note,
             ))
-            cmds.append(self._rule(
+            cmds.append(_rule(
                 self.queue_local_reply_chain(position),
-                original + self._ct_direction("reply") + [
-                    {"mangle": {"key": {"meta": {"key": "mark"}}, "value": QUEUE_MARK_OUTPUT}},
-                    queue,
-                ],
+                [*rewritten, _going("reply"), nft_set(MARK, QUEUE_MARK_OUTPUT), queue],
                 insert=True, comment=note,
             ))
         self.cmd(*cmds)
 
     @staticmethod
-    def _rewritten_to(ip: str, port: int, family: str, l4: str) -> list:
+    def _rewritten_to(ip: str, port: int, l4: str) -> list:
         """A connection that was headed for `ip:port` and had its destination rewritten."""
         return [
-            {"match": {"op": "in", "left": {"ct": {"key": "status"}}, "right": "dnat"}},
-            {"match": {"op": "==", "left": {"meta": {"key": "l4proto"}}, "right": l4}},
-            {"match": {"op": "==",
-                       "left": {"ct": {"key": f"{family} daddr", "dir": "original"}},
-                       "right": nftables_int_to_json(ip)}},
-            {"match": {"op": "==",
-                       "left": {"ct": {"key": "proto-dst", "dir": "original"}},
-                       "right": int(port)}},
+            REWRITTEN,
+            nft_match(nft_meta("l4proto"), l4),
+            nft_match({"ct": {"key": f"{ip_family(ip)} daddr", "dir": "original"}},
+                      nftables_int_to_json(ip)),
+            nft_match({"ct": {"key": "proto-dst", "dir": "original"}}, int(port)),
         ]
 
-    @staticmethod
-    def _ct_direction(direction: str) -> list:
-        return [{"match": {"op": "==", "left": {"ct": {"key": "direction"}},
-                           "right": direction}}]
-
-    def _add_external(self, srv: Service, addr: Address, ip: str, port: int, family: str,
-                      l4: str):
+    def _add_external(self, addr: Address, ip: str, port: int, l4: str):
         """Put somebody else's proxy in the path, invisibly.
 
         A stateless rewrite rather than NAT: the destination is changed on the way in
@@ -919,30 +733,27 @@ class FiregexTables(NFTableManager):
         # One host, not a network: a hand-off points at the single address the
         # operator's proxy is listening on, so any prefix a normaliser added is dropped.
         proxy_ip = hijack_endpoint(addr.proxy_ip, ip)
-        inbound = self._match(ip, port, family, l4, "daddr", "dport") + [
+        inbound = [
+            *self._towards(ip, port, l4),
             self.COUNTER,
-            {"mangle": {"key": {"payload": {"protocol": l4, "field": "dport"}},
-                        "value": int(addr.proxy_port)}},
-            {"mangle": {"key": {"payload": {"protocol": family, "field": "daddr"}},
-                        "value": addr_parse(one_address(proxy_ip))}},
+            nft_set(nft_field(l4, "dport"), int(addr.proxy_port)),
+            nft_set(nft_field(ip_family(ip), "daddr"), addr_parse(proxy_ip)),
         ]
         self.cmd(
-            self._rule(self.hijack_in_chain, inbound, insert=True),
-            self._rule(self.hijack_local_chain, inbound, insert=True),
-            self._rule(
+            _rule(self.hijack_in_chain, inbound, insert=True),
+            _rule(self.hijack_local_chain, inbound, insert=True),
+            _rule(
                 self.hijack_out_chain,
-                self._match(proxy_ip, addr.proxy_port, ip_family(proxy_ip), l4, "saddr", "sport")
-                + [
-                    {"mangle": {"key": {"payload": {"protocol": l4, "field": "sport"}},
-                                "value": int(port)}},
-                    {"mangle": {"key": {"payload": {"protocol": ip_family(proxy_ip), "field": "saddr"}},
-                                "value": addr_parse(one_address(ip))}},
+                [
+                    *self._coming_from(proxy_ip, addr.proxy_port, l4),
+                    nft_set(nft_field(l4, "sport"), int(port)),
+                    nft_set(nft_field(ip_family(proxy_ip), "saddr"), addr_parse(one_address(ip))),
                 ],
                 insert=True,
             ),
         )
 
-    def _add_proxy(self, srv: Service, ip: str, port: int, family: str, l4: str, proxy_port: int):
+    def _add_proxy(self, ip: str, port: int, l4: str, proxy_port: int | None):
         if proxy_port is None:
             raise Exception("the proxy transport needs a listening port")
         # Conntrack rewrites the destination and remembers the original, which the
@@ -953,7 +764,6 @@ class FiregexTables(NFTableManager):
         # what this host generates, which is the only way a client on this host reaches
         # a service on it. Conntrack NATs a connection once, so a rule in each is not a
         # double translation.
-        is_iface = not is_ip_parse(ip)
         # **The match is the interface, and nothing narrower.** Pinning the destination to
         # the addresses the interface carries was tried, to stop a service protecting
         # `docker0:443` from also taking every container's outbound HTTPS — which it does,
@@ -964,11 +774,10 @@ class FiregexTables(NFTableManager):
         # addresses quietly removes that. Protecting an interface protects what crosses
         # it; naming a link that carries other people's traffic is a choice, and the
         # answer to not wanting it is a narrower address, not a narrower rule.
-        redirect = (
-            self._not_ours()
-            + self._match(ip, port, family, l4, "daddr", "dport")
-            + [self.COUNTER, {"redirect": {"port": int(proxy_port)}}]
-        )
+        def redirect(to: str) -> list:
+            return [self.NOT_OURS, *self._towards(to, port, l4), self.COUNTER,
+                    {"redirect": {"port": int(proxy_port)}}]
+
         # Nothing per service on the way back. The engine's answers are brought home by
         # the conntrack mark on the connections it opened (`init()`), whatever address
         # and port they come from. A rule here used to mark everything leaving the
@@ -976,9 +785,9 @@ class FiregexTables(NFTableManager):
         # caught the connections that were open before the service started: nothing
         # redirected those, so their answers belonged to the client, and a client on
         # another host stopped hearing back the moment protection began.
-        cmds = [self._rule(self.nat_chain, redirect)]
-        if not is_iface:
-            cmds.append(self._rule(self.nat_output_chain, redirect))
+        cmds = [_rule(self.nat_chain, redirect(ip))]
+        if is_ip_parse(ip):
+            cmds.append(_rule(self.nat_output_chain, redirect(ip)))
         else:
             # An interface address has to be caught in the output hook too, and cannot be
             # caught the same way. `iifname` means nothing for a packet this host is
@@ -1006,88 +815,66 @@ class FiregexTables(NFTableManager):
             # address; without the comment they would be left behind on every stop — a
             # redirect to a port nobody is listening on any more.
             for addr in interface_addresses(ip):
-                cmds.append(self._rule(
-                    self.nat_output_chain,
-                    self._not_ours()
-                    + self._match(addr, port, ip_family(addr), l4, "daddr", "dport")
-                    + [self.COUNTER, {"redirect": {"port": int(proxy_port)}}],
-                    comment=f"{IFACE_COMMENT}{ip}",
-                ))
+                cmds.append(_rule(self.nat_output_chain, redirect(addr),
+                                  comment=f"{IFACE_COMMENT}{ip}"))
         self.cmd(*cmds)
 
     # --- reading back ---------------------------------------------------------
 
+    @staticmethod
+    def _belongs_to(rule: dict) -> tuple[str, int, str]:
+        """The transport, port and address (or interface) a rule was installed for."""
+        note = str(rule.get("comment") or "")
+        if note.startswith(ADDRESS_COMMENT):
+            proto, port, ip = note[len(ADDRESS_COMMENT):].split(" ", 2)
+            return proto, int(port), ip
+        matches = [step["match"] for step in rule["expr"] if "match" in step]
+        # A proxy-layer rule starts with the self-mark exclusion; every other one starts
+        # with the address.
+        if matches[0]["left"] == MARK:
+            matches = matches[1:]
+        where, port = matches[:2]
+        if note.startswith(IFACE_COMMENT):
+            # An output-hook rule installed for an interface matches one of that
+            # interface's addresses, so what it matches does not say whose it is. The
+            # comment does, and reading it back here is what lets the rest of this file go
+            # on treating the rule as the interface's — including `delete()`, which would
+            # otherwise never find it.
+            ip = note[len(IFACE_COMMENT):]
+        elif "payload" not in where["left"]:
+            if where["left"]["meta"]["key"] not in ("iifname", "oifname"):
+                raise ValueError("matches neither an address nor an interface")
+            ip = str(where["right"])
+        elif isinstance(where["right"], str):
+            ip = str(ip_parse(where["right"]))
+        else:
+            prefix = where["right"]["prefix"]
+            ip = f'{prefix["addr"]}/{prefix["len"]}'
+        return port["left"]["payload"]["protocol"], int(port["right"]), ip
+
     def get(self) -> list[InstalledRule]:
+        """Every rule installed for a service's address."""
+        chains = {
+            *(chain(position) for position in range(MAX_CHAIN_POSITIONS) for chain in (
+                self.queue_input_chain, self.queue_output_chain,
+                self.queue_local_request_chain, self.queue_local_reply_chain)),
+            self.hijack_in_chain, self.hijack_local_chain, self.hijack_out_chain,
+            self.nat_chain, self.nat_output_chain,
+        }
         res = []
-        chains = [
-            *[self.queue_input_chain(p) for p in range(MAX_CHAIN_POSITIONS)],
-            *[self.queue_output_chain(p) for p in range(MAX_CHAIN_POSITIONS)],
-            *[self.queue_local_request_chain(p) for p in range(MAX_CHAIN_POSITIONS)],
-            *[self.queue_local_reply_chain(p) for p in range(MAX_CHAIN_POSITIONS)],
-            self.hijack_in_chain,
-            self.hijack_local_chain,
-            self.hijack_out_chain,
-            self.divert_chain,
-            self.nat_chain,
-            self.nat_output_chain,
-            self.route_chain,
-        ]
         for rule in self.list_rules(tables=[self.table_name], chains=chains, family="inet"):
             try:
-                expr = rule["expr"]
-                note = str(rule.get("comment") or "")
-                counter = next(
-                    (e["counter"] for e in expr if isinstance(e, dict) and "counter" in e),
-                    {},
-                )
-                if note.startswith(ADDRESS_COMMENT):
-                    proto, port, ip_int = note[len(ADDRESS_COMMENT):].split(" ", 2)
-                    res.append(InstalledRule(
-                        chain=rule["chain"], handle=int(rule["handle"]), proto=proto,
-                        port=int(port), ip_int=ip_int,
-                        packets=counter.get("packets", 0), bytes_=counter.get("bytes", 0),
-                    ))
-                    continue
-                # An intercept rule starts with the self-mark exclusion; every other
-                # per-service rule starts with the address. The two rules init()
-                # installs match on `socket` or on `ct`, and fall out here.
-                if "meta" in expr[0].get("match", {}).get("left", {}):
-                    if expr[0].get("match", {}).get("left", {}).get("meta", {}).get("key") == "mark":
-                        expr = expr[1:]
-                match_left = expr[0].get("match", {}).get("left", {})
-                if "payload" in match_left:
-                    right = expr[0]["match"]["right"]
-                    if isinstance(right, str):
-                        ip_int = str(ip_parse(right))
-                    else:
-                        ip_int = f'{right["prefix"]["addr"]}/{right["prefix"]["len"]}'
-                elif "meta" in match_left and match_left["meta"].get("key") in ("iifname", "oifname"):
-                    ip_int = str(expr[0]["match"]["right"])
-                else:
-                    continue
-                # An output-hook rule installed for an interface matches one of that
-                # interface's addresses, so what it matches does not say whose it is.
-                # The comment does, and reading it back here is what lets the rest of
-                # this file go on treating the rule as the interface's — including
-                # `delete()`, which would otherwise never find it.
-                if note.startswith(IFACE_COMMENT):
-                    ip_int = note[len(IFACE_COMMENT):]
-                res.append(
-                    InstalledRule(
-                        chain=rule["chain"],
-                        handle=int(rule["handle"]),
-                        proto=expr[1]["match"]["left"]["payload"]["protocol"],
-                        port=expr[1]["match"]["right"],
-                        ip_int=ip_int,
-                        packets=counter.get("packets", 0),
-                        bytes_=counter.get("bytes", 0),
-                    )
-                )
+                proto, port, ip = self._belongs_to(rule)
             except (KeyError, TypeError, IndexError, ValueError):
                 continue  # a rule of a shape we did not write; not ours to touch
+            counter = next((step["counter"] for step in rule["expr"] if "counter" in step), {})
+            res.append(InstalledRule(
+                chain=rule["chain"], handle=int(rule["handle"]), proto=proto, port=port,
+                ip_int=ip, packets=counter.get("packets", 0), bytes_=counter.get("bytes", 0),
+            ))
         return res
 
-    def traffic(self, srv: Service, addresses: list[Address] | None = None) -> dict:
+    def traffic(self, srv: Service) -> dict:
         """How much has arrived for this service, counted by the kernel.
 
         Only the *inbound* rules, and only one of them per address. The nfqueue layer
@@ -1113,10 +900,9 @@ class FiregexTables(NFTableManager):
             TRANSPORT.NFQUEUE: {self.queue_input_chain(0), self.queue_local_request_chain(0)},
             TRANSPORT.EXTERNAL: {self.hijack_in_chain, self.hijack_local_chain},
         }.get(srv.transport, set())
-        targets = addresses if addresses is not None else srv.addresses
         packets = total_bytes = 0
         for rule in self.get():
-            if rule.chain in inbound and rule.matches_any(srv, targets):
+            if rule.chain in inbound and rule.matches_any(srv, srv.addresses):
                 packets += rule.packets
                 total_bytes += rule.bytes
         return {"packets": packets, "bytes": total_bytes}
@@ -1134,16 +920,7 @@ class FiregexTables(NFTableManager):
         """
         targets = addresses if addresses is not None else srv.addresses
         cmds = [
-            {
-                "delete": {
-                    "rule": {
-                        "family": "inet",
-                        "table": self.table_name,
-                        "chain": rule.chain,
-                        "handle": rule.handle,
-                    }
-                }
-            }
+            {"delete": {"rule": {**TABLE, "chain": rule.chain, "handle": rule.handle}}}
             for rule in self.get()
             if rule.matches_any(srv, targets)
         ]
@@ -1172,16 +949,8 @@ class FiregexTables(NFTableManager):
                 self._unguard(l4, port)
 
     def _element(self, verb: str, l4: str, port: int) -> dict:
-        return {
-            verb: {
-                "element": {
-                    "family": "inet",
-                    "table": self.table_name,
-                    "name": self.datapath_set,
-                    "elem": [{"concat": [l4, int(port)]}],
-                }
-            }
-        }
+        return {verb: {"element": {**TABLE, "name": self.datapath_set,
+                                   "elem": [{"concat": [l4, int(port)]}]}}}
 
     #: Which engine ports each running service has had guarded, so that all of them are
     #: released when it stops — including a relay whose address was removed while it ran.
@@ -1190,10 +959,16 @@ class FiregexTables(NFTableManager):
     #: whatever process is given that port next.
     _guarded: dict[str, set[tuple[str, int]]] = {}
 
-    def _guard(self, srv: Service, l4: str, port: int) -> None:
-        """Refuse whatever reaches `port` without having been redirected there."""
-        self.cmd(self._element("add", l4, port))
-        self._guarded.setdefault(str(srv.id), set()).add((l4, int(port)))
+    def guard(self, ports: set[tuple[str, int]], srv: Service | None = None) -> None:
+        """Refuse whatever reaches these ports without having been redirected there.
+
+        For a running service, until it stops. Without one the ports are an engine's that is
+        only draining, and whoever is ending it releases them.
+        """
+        for l4, port in ports:
+            self.cmd(self._element("add", l4, port))
+            if srv is not None:
+                self._guarded.setdefault(str(srv.id), set()).add((l4, int(port)))
 
     def _unguard(self, l4: str, port: int) -> None:
         # Separately, and tolerated: an element that is not there makes nft refuse the

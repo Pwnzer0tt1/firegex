@@ -87,11 +87,11 @@ def test_a_removed_address_stops_being_filtered_and_the_rest_keeps_going(
     service_id, _, _, first_channel = running
     cert = certificate(filtering_layer.ip) if filtering_layer.tls else None
     second = stand_in(filtering_layer.ipv6, tls=cert)
-    assert api.services_add_address_error(service_id, filtering_layer.ip, second.port) is None
+    gone = api.services_add_address(service_id, filtering_layer.ip, second.port)
+    assert [a["port"] for a in api.services_addresses(service_id)
+            if a["address_id"] == gone] == [second.port], "adding one did not say which it was"
     time.sleep(1.0)
 
-    gone = [a for a in api.services_addresses(service_id)
-            if a["port"] == second.port][0]["address_id"]
     assert api.services_delete_address(service_id, gone)
     time.sleep(1.0)
 

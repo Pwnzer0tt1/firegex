@@ -1,15 +1,14 @@
 import { ActionIcon, Badge, Button, Group, Menu, Tooltip } from '@mantine/core';
-import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useState } from 'react';
 import { FaPlay, FaStop, FaTrash } from 'react-icons/fa';
 import { IoSettingsSharp } from 'react-icons/io5';
 import { MdMoreHoriz } from 'react-icons/md';
 import { TbAlertTriangle } from 'react-icons/tb';
-import { bareAddress, errorNotify, okNotify } from '../../js/utils';
+import { bareAddress } from '../../js/utils';
 import { LEVEL_COLOR, Pill, PROBLEM_SHOWN_MS, serviceStateLabel, serviceTone, Sparkline } from '../Shell/ui';
 import YesNoModal from '../YesNoModal';
 import AddEditService from './AddEditService';
-import { Address, L4, protoLabel, Service, serviceQueryKey, services, Transport } from './utils';
+import { Address, L4, protoLabel, Service, services, serviceStatsQuery, Transport, useServiceAction } from './utils';
 
 /** What the network layer means, in one line, where the operator is choosing. */
 export const transportLabel = (transport: string) => ({
@@ -99,20 +98,12 @@ const RECENT_SECONDS = 15 * 60
 /**
  * What a service refused in the last {@link RECENT_SECONDS}, one number per bucket.
  *
- * Keyed exactly as `serviceStatsQuery` keys a relative range, so the list and the
- * service's own page share one cache entry instead of asking twice. Polled, because a
- * block does not emit the `update` event (a flood of them would flood every browser),
- * and the point of this column is to show an attack starting.
+ * The query the service's own page makes for the same range, so the two share one answer.
  */
 function useRecentBlocks(service: Service) {
-    const enabled = service.n_filters > 0
-    const stats = useQuery({
-        queryKey: [...serviceQueryKey, service.service_id, "stats", RECENT_SECONDS, "auto"],
-        queryFn: () => services.stats(service.service_id, { seconds: RECENT_SECONDS }),
-        enabled,
-        refetchInterval: 30_000,
-    })
-    if (!enabled || !stats.data) return { perBucket: [] as number[], total: null as number | null }
+    // No id, no question: a service with no filters has refused nothing.
+    const stats = serviceStatsQuery(service.n_filters > 0 ? service.service_id : "", { seconds: RECENT_SECONDS })
+    if (!stats.data) return { perBucket: [] as number[], total: null as number | null }
     const { buckets, series, total } = stats.data
     const perBucket = buckets.map((_, i) => series.reduce((sum, s) => sum + (s.counts[i] ?? 0), 0))
     return { perBucket, total }
@@ -134,8 +125,7 @@ const Num = ({ value }: { value: number | null }) => value === null
  * the problem strip most often asks for.
  */
 export default function ServiceTableRow({ service, onClick }: { service: Service, onClick: () => void }) {
-    const queryClient = useQueryClient()
-    const [loading, setLoading] = useState(false)
+    const { busy, run } = useServiceAction()
     const [deleteModal, setDeleteModal] = useState(false)
     const [editModal, setEditModal] = useState(false)
     const recent = useRecentBlocks(service)
@@ -145,36 +135,13 @@ export default function ServiceTableRow({ service, onClick }: { service: Service
     const external = service.transport === Transport.EXTERNAL
     const first = service.addresses?.[0]
 
-    const act = async (what: "start" | "stop") => {
-        setLoading(true)
-        try {
-            const err = what === "start"
-                ? await services.start(service.service_id)
-                : await services.stop(service.service_id)
-            if (err) errorNotify(`Could not ${what} ${service.name}`, err)
-            else {
-                okNotify(`Service ${service.name} ${what === "start" ? "started" : "stopped"}`,
-                    addressSummary(service.addresses))
-                queryClient.invalidateQueries({ queryKey: serviceQueryKey })
-            }
-        } catch (err) {
-            errorNotify(`Could not ${what} ${service.name}`, `${err}`)
-        }
-        setLoading(false)
-    }
+    const startOrStop = () => run(
+        () => running ? services.stop(service.service_id) : services.start(service.service_id),
+        `Could not ${running ? "stop" : "start"} ${service.name}`,
+        [`Service ${service.name} ${running ? "stopped" : "started"}`, addressSummary(service.addresses)])
 
-    const remove = async () => {
-        try {
-            const err = await services.remove(service.service_id)
-            if (err) errorNotify("Could not delete the service", err)
-            else {
-                okNotify("Service deleted", `${service.name} is gone`)
-                queryClient.invalidateQueries({ queryKey: serviceQueryKey })
-            }
-        } catch (err) {
-            errorNotify("Could not delete the service", `${err}`)
-        }
-    }
+    const remove = () => run(() => services.remove(service.service_id), "Could not delete the service",
+        ["Service deleted", `${service.name} is gone`])
 
     return <>
         <tr className={tone === "danger" ? "danger" : tone === "warn" ? "warn" : undefined} onClick={onClick}>
@@ -211,9 +178,9 @@ export default function ServiceTableRow({ service, onClick }: { service: Service
             <td className="fg-hide-lg"><Sparkline values={recent.perBucket} width={100} /></td>
             <td onClick={e => e.stopPropagation()} style={{ width: 1 }}>
                 <Group gap={6} wrap="nowrap" justify="flex-end">
-                    <Button variant="default" size="compact-sm" loading={loading}
+                    <Button variant="default" size="compact-sm" loading={busy}
                         leftSection={running ? <FaStop size={9} /> : <FaPlay size={9} />}
-                        onClick={() => act(running ? "stop" : "start")}>
+                        onClick={startOrStop}>
                         {running ? "Stop" : "Start"}
                     </Button>
                     <span className="fg-hide-sm">

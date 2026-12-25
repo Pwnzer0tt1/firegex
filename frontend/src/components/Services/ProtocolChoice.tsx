@@ -72,7 +72,7 @@ const PROTOCOLS: Record<string, Protocol> = {
     },
     [L4.QUIC]: {
         line: "UDP with TLS 1.3 and streams inside it, decrypted here.",
-        pick: ["A QUIC service — in practice HTTP/3, which is what the engine offers by default"],
+        pick: ["A QUIC service that is not a web service — for HTTP/3, pick HTTP(S)"],
         sees: [
             "One stream at a time, with its own filter state from beginning to end",
             "HTTP/3 rendered as HTTP/1.1, so one pattern covers it and the TCP service beside it",

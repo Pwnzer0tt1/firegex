@@ -14,7 +14,7 @@ class BearerSession():
         self.s = Session()
         self.headers = {}
 
-    def post(self, endpoint, json={}, data=""):
+    def post(self, endpoint, json=None, data=""):
         # A copy, not the dict itself: the form Content-Type belongs to this one request,
         # and writing it into the session's headers left every later JSON post claiming
         # to be a form. It went unnoticed because a successful login replaces the header
@@ -25,20 +25,18 @@ class BearerSession():
             headers["Content-Type"] = "application/x-www-form-urlencoded"
         return self.s.post(endpoint, json=json, data=data, headers=headers)
 
-    def delete(self, endpoint, json={}):
+    def delete(self, endpoint, json=None):
         return self.s.delete(endpoint, json=json, headers=self.headers)
     
-    def put(self, endpoint, json={}):
+    def put(self, endpoint, json=None):
         return self.s.put(endpoint, json=json, headers=self.headers)
 
-    def get(self, endpoint, json={}):
+    def get(self, endpoint, json=None):
         return self.s.get(endpoint, json=json, headers=self.headers)
-    
-    def set_token(self,token):
+
+    def set_token(self, token):
         self.headers = {"Authorization": f"Bearer {token}"}
-    
-    def unset_token(self):
-        self.headers = {}
+
 
 class FiregexAPI:
     def __init__(self,address):
@@ -64,10 +62,6 @@ class FiregexAPI:
             return bool(self.status().get("auth_disabled"))
         except Exception:
             return False
-
-    def logout(self):
-        self.s.unset_token()
-        return True
 
     def set_password(self,password: str):
         req = self.s.post(f"{self.address}api/set-password", json={"password":password})
@@ -101,7 +95,8 @@ class FiregexAPI:
         return req.json()
 
     def reset(self, delete: bool):
-        self.s.post(f"{self.address}api/reset", json={"delete":delete})
+        req = self.s.post(f"{self.address}api/reset", json={"delete":delete})
+        return verify(req)
 
     def export_backup(self):
         req = self.s.get(f"{self.address}api/export")
@@ -183,7 +178,7 @@ class FiregexAPI:
             "ip_int": ip_int, "port": port, "proxy_ip": proxy_ip, "proxy_port": proxy_port,
             **extra,
         })
-        return verify(req)
+        return req.json()["address_id"] if verify(req) else None
 
     def services_add_address_error(self, service_id: str, ip_int: str, port: int,
                                    proxy_ip: str | None = None, proxy_port: int | None = None,
@@ -360,14 +355,6 @@ class FiregexAPI:
             f"{self.address}api/services/{service_id}/filters/{filter_id}/regexes", json=body)
         return verify(req)
 
-    def services_add_regex_full(self, service_id: str, filter_id: str, **body):
-        """The raw form, for the cases that are supposed to be refused."""
-        req = self.s.post(
-            f"{self.address}api/services/{service_id}/filters/{filter_id}/regexes", json=body)
-        if req.status_code < 400:
-            return None
-        return req.json().get("detail", "")
-
     def services_add_regex_error(self, service_id: str, filter_id: str, regex: str):
         req = self.s.post(f"{self.address}api/services/{service_id}/filters/{filter_id}/regexes",
                           json={"regex": base64.b64encode(regex.encode()).decode()})
@@ -389,11 +376,6 @@ class FiregexAPI:
         if req.status_code < 400:
             return None
         return req.json().get("detail", "")
-
-    def services_delete_regex(self, service_id: str, filter_id: str, regex_id: str):
-        req = self.s.delete(
-            f"{self.address}api/services/{service_id}/filters/{filter_id}/regexes/{regex_id}")
-        return verify(req)
 
     # --- Services: the live log ------------------------------------------------
     def services_logs(self, service_id: str):

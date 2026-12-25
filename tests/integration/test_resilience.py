@@ -46,7 +46,7 @@ def test_an_exception_in_a_filter_says_the_traffic_went_through_unfiltered(
     embedded in the binary, which sends an `EXCEPTION` line. The proxy's worker is a
     separate process that catches the exception and answers with an ordinary ACCEPT, so
     nothing crosses the frame boundary to tell the engine apart from a filter that
-    agreed; it marks the diagnostics channel instead and `_pump_stderr` turns that back
+    agreed; it marks the diagnostics channel instead and `_Datapath._pump` turns that back
     into the same `_on_exception`.
 
     Without it the proxy said only what a traceback says — that a filter broke, and

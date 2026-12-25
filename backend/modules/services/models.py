@@ -12,7 +12,6 @@ that can host it, and the service does not have to be recreated to change either
 """
 
 import base64
-import uuid
 
 from utils import is_ip_parse
 
@@ -22,12 +21,11 @@ class TRANSPORT:
 
     #: Packets are queued to userspace and a verdict is handed back to the kernel.
     #: Nothing is terminated, so the service sees the original connection, and the
-    #: kernel keeps forwarding if the filter dies. It cannot rewrite a payload
-    #: without desynchronising the stream.
+    #: kernel keeps forwarding if the filter dies.
     NFQUEUE = "nfqueue"
-    #: The connection is terminated and reopened towards the service. That buys exact
-    #: rewriting, kernel-side reassembly, backpressure and TLS; it costs the kernel's
-    #: fail-open backstop, which the engine rebuilds itself.
+    #: The connection is terminated and reopened towards the service. That buys
+    #: kernel-side reassembly, backpressure and TLS; it costs the kernel's fail-open
+    #: backstop, which the engine rebuilds itself.
     PROXY = "proxy"
     #: The traffic is handed to a proxy the operator runs themselves, by rewriting the
     #: destination on the way in and undoing it on the way out. Firegex inspects
@@ -113,6 +111,20 @@ class L4:
         if str(proto) == L4.HTTP:
             return (L4.TCP, L4.UDP)
         return (L4.l4_of(proto),)
+
+
+def needs_certificate(proto: str, edges) -> bool:
+    """Whether a service speaking `proto`, reached at addresses spoken as `edges`, has
+    anything to decrypt.
+
+    TLS and QUIC always: every connection is decrypted. `http` only once one of its
+    addresses is reached over HTTPS or HTTP/3 — a web service answering in the clear alone
+    decrypts nothing, and asking it for a certificate was asking for something the engine
+    would never read. `needsCertificate` on the frontend has to agree.
+    """
+    if proto in (L4.TLS, L4.QUIC):
+        return True
+    return proto == L4.HTTP and any(edge in (L4.TLS, L4.QUIC) for edge in edges)
 
 
 class PROTO:
@@ -292,20 +304,6 @@ class Address:
     def from_dict(cls, var: dict):
         return cls(**var)
 
-    def to_dict(self) -> dict:
-        return {
-            "address_id": self.id,
-            "service_id": self.service_id,
-            "ip_int": self.ip_int,
-            "port": self.port,
-            "proto": self.proto,
-            "edge": self.edge,
-            "target_port": self.target_port,
-            "upstream": self.upstream,
-            "proxy_ip": self.proxy_ip,
-            "proxy_port": self.proxy_port,
-        }
-
     @property
     def is_interface(self) -> bool:
         return not is_ip_parse(self.ip_int)
@@ -386,46 +384,13 @@ class Service:
 
     @property
     def needs_certificate(self) -> bool:
-        """Whether this service cannot run without a certificate.
-
-        TLS and QUIC always: every connection is decrypted. `http` only once one of its
-        addresses is reached over HTTPS or HTTP/3 — a web service answering in the clear
-        alone decrypts nothing, and asking it for a certificate was asking for something
-        the engine would never read. The rule lives here and in `needs_certificate` in
-        the router (which asks it of addresses not written yet) and in
-        `needsCertificate` on the frontend; they have to agree.
-        """
-        if str(self.proto) in (L4.TLS, L4.QUIC):
-            return True
-        return str(self.proto) == L4.HTTP and any(
-            str(a.edge) in (L4.TLS, L4.QUIC) for a in self.addresses)
+        """Whether this service cannot run without a certificate."""
+        return needs_certificate(self.proto, [a.edge for a in self.addresses])
 
     @property
     def has_certificate(self) -> bool:
         return bool(self.tls_cert and self.tls_cert.strip()
                     and self.tls_key and self.tls_key.strip())
-
-    @property
-    def l4(self) -> str:
-        """The transport the kernel sees, which is what a rule has to match.
-
-        Only meaningful where a service has one. An `http` service is reached on both,
-        and everything that used to ask this of such a service asks `carries` instead:
-        the answer here is its addresses' default, not a claim about all of them.
-        """
-        return L4.l4_of(self.proto)
-
-    def carries(self, l4: str) -> bool:
-        """Whether any of this service's addresses is reached over `l4`.
-
-        The question every rule, listener and relay actually has, and the one that
-        stopped having a single answer when `http` arrived. A service with no addresses
-        yet is answered from its protocol, so a check made at creation — before there is
-        an address to look at — still means something.
-        """
-        if not self.addresses:
-            return l4 in L4.edges_of(self.proto)
-        return any(L4.l4_of(addr.proto or self.proto) == l4 for addr in self.addresses)
 
     @property
     def udp_addresses(self) -> list:
@@ -459,20 +424,6 @@ class Service:
         udp = {addr.id for addr in self.udp_addresses}
         return any(addr.is_ipv6 for addr in self.addresses if addr.id not in udp)
 
-    def to_dict(self) -> dict:
-        # The certificate goes out, the key never does: it is write-only from the
-        # API's point of view, and a service listing is the easiest place to leak it.
-        return {
-            "service_id": self.id,
-            "name": self.name,
-            "status": self.status,
-            "proto": self.proto,
-            "transport": self.transport,
-            "fail_open": self.fail_open,
-            "addresses": [addr.to_dict() for addr in self.addresses],
-        }
-
-
 class Filter:
     """One link in a service's chain."""
 
@@ -500,19 +451,6 @@ class Filter:
     @classmethod
     def from_dict(cls, var: dict):
         return cls(**var)
-
-    def to_dict(self) -> dict:
-        return {
-            "filter_id": self.id,
-            "service_id": self.service_id,
-            "position": self.position,
-            "kind": self.kind,
-            "name": self.name,
-            "active": self.active,
-            "proto": self.proto,
-            "blocked": self.blocked,
-        }
-
 
 class Regex:
     """One pattern inside a regex filter.
@@ -546,17 +484,6 @@ class Regex:
         var["regex"] = base64.b64decode(var["regex"])
         return cls(**var)
 
-    def to_dict(self) -> dict:
-        return {
-            "regex_id": self.id,
-            "filter_id": self.filter_id,
-            "regex": base64.b64encode(self.regex).decode(),
-            "mode": self.mode,
-            "case_sensitive": self.case_sensitive,
-            "active": self.active,
-            "blocked": self.blocked,
-        }
-
     @property
     def is_input(self) -> bool:
         return self.mode in (MODE.CLIENT_TO_SERVER, MODE.BOTH)
@@ -564,7 +491,3 @@ class Regex:
     @property
     def is_output(self) -> bool:
         return self.mode in (MODE.SERVER_TO_CLIENT, MODE.BOTH)
-
-
-def new_id() -> str:
-    return str(uuid.uuid4())

@@ -57,7 +57,7 @@ async fn spawn_tls_echo(cert: &str, key: &str) -> std::net::SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
-        let acceptor = tls::acceptor(config);
+        let acceptor = tokio_rustls::TlsAcceptor::from(config);
         loop {
             let Ok((sock, _)) = listener.accept().await else {
                 continue;
@@ -219,7 +219,7 @@ async fn spawn_sni_reporter(cert: &str, key: &str) -> std::net::SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
-        let acceptor = tls::acceptor(config);
+        let acceptor = tokio_rustls::TlsAcceptor::from(config);
         loop {
             let Ok((sock, _)) = listener.accept().await else {
                 continue;

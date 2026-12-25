@@ -1,11 +1,23 @@
+import builtins
+import functools
 from inspect import Parameter, signature
 from itertools import product
-from firegex.pyfilters.internals.models import Action, ExceptionAction, FullStreamAction
-from firegex.pyfilters.internals.models import FilterHandler, PacketHandlerResult
-import functools
-from firegex.pyfilters.internals.data import DataStreamCtx
-from firegex.pyfilters.internals.exceptions import NotReadyToRun, StreamFullReject, DropPacket, RejectConnection, StreamFullDrop
-from firegex.pyfilters.internals.data import RawPacket
+
+from firegex.pyfilters.internals.data import DataStreamCtx, RawPacket
+from firegex.pyfilters.internals.exceptions import (
+    DropPacket,
+    NotReadyToRun,
+    RejectConnection,
+    StreamFullDrop,
+    StreamFullReject,
+)
+from firegex.pyfilters.internals.models import (
+    Action,
+    ExceptionAction,
+    FilterHandler,
+    FullStreamAction,
+    PacketHandlerResult,
+)
 
 def _type_name(annotation) -> str:
     return getattr(annotation, "__name__", None) or str(annotation)
@@ -159,7 +171,7 @@ def get_filters_info(code:str, proto:str|None = None) -> list[FilterHandler]:
 
 
 def get_filter_names(code:str, proto:str|None = None) -> list[str]:
-    return [ele.name for ele in get_filters_info(code, proto)]    
+    return [ele.name for ele in get_filters_info(code, proto)]
 
 
 def get_code_proto(code:str) -> str:
@@ -168,16 +180,10 @@ def get_code_proto(code:str) -> str:
     Raises the same errors `get_filters_info` does, so a file that mixes two protocols
     is reported here with the reason rather than silently classified as one of them.
     """
-    from firegex.pyfilters.models import type_annotations_associations
     infos = get_filters_info(code)
-    if infos:
-        return infos[0].proto
     # A file with no filters yet speaks the simplest protocol there is: it asks for
     # nothing, so nothing is ruled out.
-    return min(
-        type_annotations_associations,
-        key=lambda p: (len(type_annotations_associations[p]), p),
-    )
+    return infos[0].proto if infos else simplest_proto()
 
 #: What a model raises while being built, and the verdict it means. `NotReadyToRun` is
 #: not here: it is the ordinary "there is nothing to give this filter yet", handled by
@@ -209,7 +215,9 @@ def handle_packet(glob: dict) -> None:
     built = {RawPacket: internal_data.current_pkt}
 
     for filter in internal_data.filter_call_info:
-        args = []
+        # Every parameter is built, also once one of them has nothing to give: a model that
+        # follows a stream has to be shown each chunk of it, or the next one it is shown is
+        # joined to a stream with a hole in the middle.
         for data_type, build in filter.params.items():
             if data_type not in built:
                 try:
@@ -221,13 +229,9 @@ def handle_packet(glob: dict) -> None:
                     result.action = action
                     result.matched_by = matched_by or filter.name
                     return result.set_result()
-            if built[data_type] is None:
-                args = None  # nothing to give this filter yet; it is not called
-                break
-            args.append(built[data_type])
-
-        if args is None:
-            continue
+        args = [built[data_type] for data_type in filter.params]
+        if any(arg is None for arg in args):
+            continue  # nothing to give this filter yet; it is not called
 
         # A model may hand back several of itself — a chunk carrying three HTTP requests
         # is three calls, not one call with a list. Where more than one parameter does
@@ -315,3 +319,27 @@ def compile(glob: dict) -> None:
         print("WARNING: This function should not be called", flush=True)
 
     glob["exit"] = fake_exit
+
+
+class FilterModule:
+    """A filter file, compiled once and executed afresh for every connection.
+
+    `filename` is the operator's own, so a traceback names the file they wrote with the line
+    numbers they see in the editor. Making one runs the file: what cannot load raises here.
+    """
+
+    def __init__(self, source: str, filename: str, enabled: list[str] | None = None):
+        self._code = builtins.compile(source, filename, "exec")
+        #: The functions left switched on, or `None` for every one the file defines.
+        self._enabled = enabled
+        self.handlers: list[FilterHandler] = DataStreamCtx(
+            self.connection(), init_pkt=False
+        ).filter_call_info
+
+    def connection(self) -> dict:
+        """The globals one connection's packets are to be handled with."""
+        glob: dict = {}
+        exec(self._code, glob, glob)
+        glob["__firegex_pyfilter_enabled"] = self._enabled
+        compile(glob)
+        return glob

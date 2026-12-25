@@ -218,8 +218,8 @@ pub fn parse_ruleset_reusing(
         serde_json::from_str(line).map_err(|e| format!("malformed ruleset: {e}"))?;
 
     // The order the backend sent is the order the operator set, and it is kept. An
-        // Python — which quietly turned the chain into a set, so a filter placed after
-    // another could run before it. Nothing visible said so until a test asked whether
+    // earlier version grouped every pattern first and then the Python — which quietly
+    // turned the chain into a set, so a filter placed after another could run before it. Nothing visible said so until a test asked whether
     // a pattern could catch what the filter before it had written.
     //
     // Patterns of one filter still share a database, because that is what makes matching
@@ -331,24 +331,10 @@ pub fn parse_ruleset_reusing(
                 });
                 out.push(match kept {
                     Some(filter) => filter,
-                    None => {
-                        let mut active = std::collections::HashMap::new();
-                        for prev in previous {
-                            if let Some(conns) = prev.active_connections() {
-                                for (conn, (meta, started)) in conns {
-                                    active
-                                        .entry(conn)
-                                        .and_modify(|e: &mut (_, bool)| e.1 |= started)
-                                        .or_insert((meta, started));
-                                }
-                            }
-                        }
-                        Arc::new(
-                            PyWorkerRule::new(id, command, code_path, enabled, deadline)
-                                .reusable_as(key)
-                                .with_active_connections(active),
-                        )
-                    }
+                    None => Arc::new(
+                        PyWorkerRule::new(id, command, code_path, enabled, deadline)
+                            .reusable_as(key),
+                    ),
                 })
             }
         }

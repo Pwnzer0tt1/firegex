@@ -5,10 +5,9 @@ from fastapi import APIRouter, HTTPException
 from utils.sqlite import SQLite
 from utils import ip_parse, ip_family, socketio_emit
 from utils.models import ResetRequest, StatusMessageModel
-from modules.firewall.nftables import FiregexTables
 from modules.firewall.firewall import FirewallManager
 from modules.firewall.models import FirewallSettings, RuleInfo, RuleModel, RuleFormAdd, Mode, Table
-        
+
 db = SQLite('db/firewall-rules.db', {
     'rules': {
         'rule_id': 'INT PRIMARY KEY CHECK (rule_id >= 0)',
@@ -35,17 +34,12 @@ app = APIRouter()
 firewall = FirewallManager(db)
 
 async def reset(params: ResetRequest):
-    if not params.delete: 
-        db.backup()
-    await firewall.close()
-    FiregexTables().reset()
     if params.delete:
         db.delete()
         db.init()
-    else:
-        db.restore()
+    # Rebuilt from what the database says now: `set` replaces the tables in one batch, so
+    # taking them down first would only leave the host without a firewall in between.
     await firewall.init()
-    
 
 async def startup():
     db.init()
@@ -56,9 +50,6 @@ async def shutdown():
     if not firewall.keep_rules:
         await firewall.close()
     db.disconnect()
-
-async def refresh_frontend(additional:list[str]=[]):
-    await socketio_emit(["firewall"]+additional)
 
 async def apply_changes(undo=None):
     """Put what the database now says into the kernel, or put the database back.
@@ -83,7 +74,7 @@ async def apply_changes(undo=None):
             status_code=400,
             detail=f"nftables refused the new firewall, so nothing was changed: {e}",
         )
-    await refresh_frontend()
+    await socketio_emit(["firewall"])
     return {'status': 'ok'}
 
 
@@ -157,18 +148,17 @@ def _address_or_interface(value: str, what: str) -> tuple[str, bool]:
     return value, False
 
 def parse_and_check_rule(rule:RuleModel):
-    
     if rule.table == Table.MANGLE and rule.mode == Mode.FORWARD:
         raise HTTPException(status_code=400, detail="Mangle table does not support forward mode")
-    
+
     rule.src, is_src_ip = _address_or_interface(rule.src, "source")
     rule.dst, is_dst_ip = _address_or_interface(rule.dst, "destination")
-    
+
     if is_src_ip and is_dst_ip and ip_family(rule.dst) != ip_family(rule.src):
         raise HTTPException(status_code=400, detail="Destination and source addresses must be of the same family")
     
-    rule.port_dst_from, rule.port_dst_to = min(rule.port_dst_from, rule.port_dst_to), max(rule.port_dst_from, rule.port_dst_to)
-    rule.port_src_from, rule.port_src_to = min(rule.port_src_from, rule.port_src_to), max(rule.port_src_from, rule.port_src_to)
+    rule.port_dst_from, rule.port_dst_to = sorted((rule.port_dst_from, rule.port_dst_to))
+    rule.port_src_from, rule.port_src_to = sorted((rule.port_src_from, rule.port_src_to))
 
     return rule
 
@@ -187,22 +177,13 @@ def _write_rules(rows: list[dict]) -> None:
     ])
 
 @app.post('/rules', response_model=StatusMessageModel)
-async def add_new_service(form: RuleFormAdd):
-    """Edit rule table"""
-    rules = [parse_and_check_rule(ele) for ele in form.rules]
+async def set_rules(form: RuleFormAdd):
+    """Replace every rule, and the policy"""
+    rules = [parse_and_check_rule(rule) for rule in form.rules]
     before = db.query(f"SELECT {', '.join(RULE_COLUMNS)} FROM rules ORDER BY rule_id;")
     policy_before = firewall.policy
     try:
-        _write_rules([
-            {
-                "active": ele.active, "name": ele.name, "proto": ele.proto,
-                "src": ele.src, "dst": ele.dst,
-                "port_src_from": ele.port_src_from, "port_dst_from": ele.port_dst_from,
-                "port_src_to": ele.port_src_to, "port_dst_to": ele.port_dst_to,
-                "action": ele.action, "mode": ele.mode, "table": ele.table,
-            }
-            for ele in rules
-        ])
+        _write_rules([rule.model_dump() for rule in rules])
         firewall.policy = form.policy.value
     except sqlite3.IntegrityError:
         raise HTTPException(status_code=400, detail="Error saving the rules: maybe there are duplicated rules")

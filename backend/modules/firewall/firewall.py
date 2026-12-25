@@ -1,9 +1,8 @@
 import asyncio
 import traceback
+from modules.firewall.models import Action, FirewallSettings, Rule
 from modules.firewall.nftables import FiregexTables
-from modules.firewall.models import Rule, FirewallSettings
 from utils.sqlite import SQLite
-from modules.firewall.models import Action
 
 nft = FiregexTables()
 
@@ -25,7 +24,9 @@ class FirewallManager:
             nft.reset()
     
     async def init(self):
-        nft.init()
+        # Straight to the firewall as configured. An empty one that accepts everything
+        # used to be installed first, which opened the host in between — on an instance
+        # keeping its rules across a restart (`keep_rules`), for no reason at all.
         await self.reload()
         if self._watch is None or self._watch.done():
             self._watch = asyncio.create_task(self._watch_table())
@@ -57,117 +58,41 @@ class FirewallManager:
             else:
                 nft.reset()
     
+    def _flag(self, name: str, default: bool = False) -> bool:
+        return self.db.get(name, "1" if default else "0") == "1"
+
+    def _set_flag(self, name: str, value: bool) -> None:
+        self.db.put(name, "1" if value else "0")
+
     @property
-    def settings(self):
-        return FirewallSettings(
-                keep_rules=self.keep_rules,
-                allow_loopback=self.allow_loopback,
-                allow_established=self.allow_established,
-                allow_icmp=self.allow_icmp,
-                multicast_dns=self.multicast_dns,
-                allow_upnp=self.allow_upnp,
-                drop_invalid=self.drop_invalid,
-                allow_dhcp=self.allow_dhcp,
-                allow_dnat=self.allow_dnat,
-            )
-    
+    def settings(self) -> FirewallSettings:
+        # All of them on until somebody turns them off, but for keeping the rules.
+        return FirewallSettings(**{
+            name: self._flag(name, default=name != "keep_rules")
+            for name in FirewallSettings.model_fields
+        })
+
     @settings.setter
-    def settings(self, value:FirewallSettings):
-        self.keep_rules = value.keep_rules
-        self.allow_loopback=value.allow_loopback
-        self.allow_established=value.allow_established
-        self.allow_icmp=value.allow_icmp
-        self.multicast_dns=value.multicast_dns
-        self.allow_upnp=value.allow_upnp
-        self.drop_invalid=value.drop_invalid
-        self.allow_dhcp=value.allow_dhcp
-        self.allow_dnat=value.allow_dnat
+    def settings(self, value: FirewallSettings):
+        for name, on in value.model_dump().items():
+            self._set_flag(name, on)
 
     @property
-    def policy(self):
-        return self.db.get("POLICY", Action.ACCEPT)
-    
+    def keep_rules(self) -> bool:
+        return self._flag("keep_rules")
+
+    @property
+    def policy(self) -> str:
+        return self.db.get("POLICY", Action.ACCEPT.value)
+
     @policy.setter
-    def policy(self, value):
-        self.db.set("POLICY", value)
-    
+    def policy(self, value: str):
+        self.db.put("POLICY", value)
+
     @property
-    def enabled(self):
-        return self.db.get("ENABLED", "0") == "1"
-    
+    def enabled(self) -> bool:
+        return self._flag("ENABLED")
+
     @enabled.setter
-    def enabled(self, value):
-        self.db.set("ENABLED", "1" if value else "0")
-    
-    @property
-    def keep_rules(self):
-        return self.db.get("keep_rules", "0") == "1"
-    
-    @keep_rules.setter
-    def keep_rules(self, value):
-        self.db.set("keep_rules", "1" if value else "0")
-
-    @property
-    def allow_loopback(self):
-        return self.db.get("allow_loopback", "1") == "1"
-    
-    @allow_loopback.setter
-    def allow_loopback(self, value):
-        self.db.set("allow_loopback", "1" if value else "0")
-    
-    @property
-    def allow_icmp(self):
-        return self.db.get("allow_icmp", "1") == "1"
-    
-    @allow_icmp.setter
-    def allow_icmp(self, value):
-        self.db.set("allow_icmp", "1" if value else "0")
-
-    @property
-    def allow_established(self):
-        return self.db.get("allow_established", "1") == "1"
-    
-    @allow_established.setter
-    def allow_established(self, value):
-        self.db.set("allow_established", "1" if value else "0")
-        
-    @property
-    def multicast_dns(self):
-        return self.db.get("multicast_dns", "1") == "1"
-    
-    @multicast_dns.setter
-    def multicast_dns(self, value):
-        self.db.set("multicast_dns", "1" if value else "0")
-    
-    @property
-    def allow_upnp(self):
-        return self.db.get("allow_upnp", "1") == "1"
-    
-    @allow_upnp.setter
-    def allow_upnp(self, value):
-        self.db.set("allow_upnp", "1" if value else "0")
-    
-    @property
-    def drop_invalid(self):
-        return self.db.get("drop_invalid", "1") == "1"
-    
-    @drop_invalid.setter
-    def drop_invalid(self, value):
-        self.db.set("drop_invalid", "1" if value else "0")
-    
-    @property
-    def allow_dhcp(self):
-        return self.db.get("allow_dhcp", "1") == "1"
-    
-    @allow_dhcp.setter
-    def allow_dhcp(self, value):
-        self.db.set("allow_dhcp", "1" if value else "0")
-
-    @property
-    def allow_dnat(self):
-        return self.db.get("allow_dnat", "1") == "1"
-
-    @allow_dnat.setter
-    def allow_dnat(self, value):
-        self.db.set("allow_dnat", "1" if value else "0")
-
+    def enabled(self, value: bool):
+        self._set_flag("ENABLED", value)

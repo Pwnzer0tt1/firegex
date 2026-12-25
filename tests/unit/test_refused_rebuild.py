@@ -42,7 +42,7 @@ class _Queued:
 
     async def retire(self, keep_filtering, then=None):
         if then:
-            then()
+            await then()
 
 
 class _Quiet:

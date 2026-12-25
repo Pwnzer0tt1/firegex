@@ -99,33 +99,36 @@ class ServiceLog:
         self._flush_task = loop.create_task(self._flush_later())
 
     async def _flush_later(self) -> None:
-        await asyncio.sleep(FLUSH_INTERVAL)
-        entries, dropped = self._pending, self._dropped
-        self._pending, self._dropped = [], 0
-        if not entries:
-            return
-        if dropped:
-            # A number of its own. It used to reuse the last line's, which the browser
-            # dedupes on: whichever of the two arrived second was thrown away, and it was
-            # usually this one — the only line saying how much had not been shown.
-            self.seq += 1
-            entries.append({
-                "at": int(time.time() * 1000),
-                "level": LEVEL.WARN,
-                "text": f"... and {dropped} more line(s) in the same instant",
-                "seq": self.seq,
-            })
-        # Reached through the module rather than imported by value: `utils.socketio` is
-        # assigned when the app starts, so a direct import would capture the `None` it
-        # holds at import time and silently never emit anything.
-        try:
-            if utils.socketio is not None:
+        # Until nothing is waiting: a line added while a batch is on its way finds this task
+        # still running and leaves itself to it. Flushed once, it sat there until the next
+        # line came along — the last words of a filter, usually.
+        while self._pending:
+            await asyncio.sleep(FLUSH_INTERVAL)
+            entries, dropped = self._pending, self._dropped
+            self._pending, self._dropped = [], 0
+            if dropped:
+                # A number of its own. It used to reuse the last line's, which the browser
+                # dedupes on: whichever of the two arrived second was thrown away, and it was
+                # usually this one — the only line saying how much had not been shown.
+                self.seq += 1
+                entries.append({
+                    "at": int(time.time() * 1000),
+                    "level": LEVEL.WARN,
+                    "text": f"... and {dropped} more line(s) in the same instant",
+                    "seq": self.seq,
+                })
+            # Reached through the module rather than imported by value: `utils.socketio` is
+            # assigned when the app starts, so a direct import would capture the `None` it
+            # holds at import time and silently never emit anything.
+            if not entries or utils.socketio is None:
+                continue
+            try:
                 await utils.socketio.emit(
                     "log", {"service_id": self.service_id, "entries": entries}
                 )
                 await self._tell_counters_moved(entries)
-        except Exception:
-            pass  # a browser that is not listening is not a reason to disturb the datapath
+            except Exception:
+                pass  # a browser that is not listening is not a reason to disturb the datapath
 
     async def _tell_counters_moved(self, entries: list[dict]) -> None:
         """Say that the totals and the chart are out of date, at most every so often.

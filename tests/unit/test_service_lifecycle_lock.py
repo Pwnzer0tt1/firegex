@@ -30,7 +30,7 @@ class _Transport:
     async def retire(self, keep_filtering, then=None):
         await self.stop()
         if then:
-            then()
+            await then()
 
 
 class _Quiet:
@@ -43,6 +43,9 @@ class _Quiet:
         return set()
 
     def release_guards(self, *args, **kwargs):
+        pass
+
+    def guard(self, *args, **kwargs):
         pass
 
     def query(self, *args, **kwargs):
@@ -81,6 +84,60 @@ def test_two_stops_at_once_take_it_down_once(manager):
     asyncio.run(run())
     assert seen["stop"] == 1, "the second stop tore down a datapath that was already gone"
     assert not service.active
+
+
+def test_a_stop_during_a_restart_is_not_lost(manager):
+    """A restart let go of the lock between its two halves: a stop arriving there found a
+    service that was not running, answered "ok", and the second half then started it."""
+    service, _ = manager
+
+    async def run():
+        await service.enable()
+        rebuilding = asyncio.create_task(service.refresh(service.srv))
+        await asyncio.sleep(0.01)  # in its stop half
+        await service.disable()
+        await rebuilding
+
+    asyncio.run(run())
+    assert not service.active, "the restart started a service its operator had stopped"
+
+
+def test_a_start_that_fails_leaves_no_rules_behind(manager, monkeypatch):
+    """The rules go in one address at a time. Refused at the second, the first one's stayed
+    in the kernel, steering traffic at a datapath that had just been stopped."""
+    service, seen = manager
+    installed = []
+
+    class Kernel(_Quiet):
+        def add(self, *args, **kwargs):
+            installed.append("the first address")
+            raise Exception("nft refused the second one")
+
+        def delete(self, *args, **kwargs):
+            installed.clear()
+            return set()
+
+    monkeypatch.setattr(firewall, "nft", Kernel())
+    with pytest.raises(Exception, match="refused"):
+        asyncio.run(service.enable())
+    assert not installed, "rules survived a service that did not start"
+    assert seen["stop"] == 1 and not service.active
+
+
+def test_a_datapath_already_replaced_is_not_recovered(manager):
+    """An operator who restarted the service got there first: recovering then took down the
+    healthy datapath that had replaced the dead one."""
+    service, seen = manager
+
+    async def run():
+        await service.enable()
+        dead = service.transport
+        await service.refresh(service.srv)
+        await service._recover_datapath(dead, "the engine", 1)
+
+    asyncio.run(run())
+    assert service.active
+    assert seen["start"] == 2, "the replacement was restarted for its predecessor's death"
 
 
 class _Rules(_Quiet):

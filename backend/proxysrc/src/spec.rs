@@ -1,9 +1,8 @@
 //! Filters built from a text spec.
 //!
-//! Provisional: the real engine will take its filters from the backend. This exists
-//! so the datapath's guarantees can be driven from outside the process — the Python
-//! suite needs to be able to ask for a filter that panics, or one that never returns,
-//! without linking against the crate.
+//! Not how a service gets its filters: the backend sends those as a ruleset
+//! ([`crate::rules`]). This exists so the datapath's guarantees can be driven from outside
+//! the process, by asking for a filter that panics or one that never returns.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;

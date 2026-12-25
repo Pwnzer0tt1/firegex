@@ -11,94 +11,44 @@ round, so this errs towards showing you less than will actually happen.
 """
 
 import asyncio
-import socket
+from collections import Counter
 
 from rich import print
 from rich.markup import escape
 
+from firegex import simproxy
 from firegex.regex import Ruleset
 
 
 def _log(module: str, message: str, level: str = "INFO"):
-    colour = {"INFO": "blue", "WARNING": "yellow", "ERROR": "red"}.get(level, "blue")
-    print(f"[bold {colour}][{level}][/] [bold]\\[{escape(module)}][/] {message}")
-
-
-async def _pump(rules: Ruleset, reader, writer, is_input: bool, on_block):
-    """Move one direction, applying the ruleset to every chunk."""
-    try:
-        while True:
-            try:
-                data = await reader.read(4096)
-            except Exception:
-                break
-            if not data:
-                break
-            try:
-                blocked_by = rules.apply(data, is_input)
-            except Exception as e:
-                # A ruleset that blows up mid-connection must not take the traffic with
-                # it; the real datapath fails open too, and so does this.
-                _log("filter", f"failed on this chunk ({escape(str(e))}), forwarding it", "ERROR")
-                blocked_by = None
-            if blocked_by is not None:
-                on_block(blocked_by)
-                _log("block", f"connection refused by [bold]{escape(blocked_by)}[/]", "WARNING")
-                break
-            writer.write(data)
-            await writer.drain()
-    finally:
-        writer.close()
-        try:
-            await writer.wait_closed()
-        except Exception:
-            pass
-
-
-async def _handle(reader, writer, rules: Ruleset, target_ip: str, target_port: int,
-                  ipv6: bool, counters: dict):
-    peer = writer.get_extra_info("peername")
-    _log("listener", f"accepted {escape(str(peer[0]))}:{peer[1]}")
-    try:
-        remote_reader, remote_writer = await asyncio.open_connection(
-            target_ip, target_port, family=socket.AF_INET6 if ipv6 else socket.AF_INET
-        )
-    except Exception as e:
-        _log("listener", f"cannot reach {escape(target_ip)}:{target_port}: {escape(str(e))}", "ERROR")
-        writer.close()
-        return
-
-    def on_block(rule_id: str):
-        counters[rule_id] = counters.get(rule_id, 0) + 1
-
-    await asyncio.gather(
-        _pump(rules, reader, remote_writer, True, on_block),
-        _pump(rules, remote_reader, writer, False, on_block),
-    )
-    remote_writer.close()
-
-
-async def _serve(rules: Ruleset, target_ip: str, target_port: int,
-                 local_ip: str, local_port: int, ipv6: bool, counters: dict):
-    server = await asyncio.start_server(
-        lambda r, w: _handle(r, w, rules, target_ip, target_port, ipv6, counters),
-        local_ip, local_port, family=socket.AF_INET6 if ipv6 else socket.AF_INET,
-    )
-    _log("listener",
-         f"listening on [bold]{escape(local_ip)}:{local_port}[/] "
-         f"and forwarding to [bold]{escape(target_ip)}:{target_port}[/]")
-    async with server:
-        await server.serve_forever()
+    colour = {"INFO": "blue", "WARNING": "yellow", "ERROR": "red"}[level]
+    print(f"[bold {colour}]\\[{level}][/] [bold]\\[{escape(module)}][/] {message}")
 
 
 def run_regex_simulation(rules: Ruleset, target_ip: str, target_port: int,
                          local_ip: str, local_port: int, ipv6: bool = False):
-    counters: dict[str, int] = {}
+    refused: Counter[str] = Counter()
+
+    def judge(data: bytes, is_input: bool) -> str:
+        try:
+            blocked_by = rules.apply(data, is_input)
+        except Exception as e:
+            # A ruleset that blows up mid-connection must not take the traffic with
+            # it; the real datapath fails open too, and so does this.
+            _log("filter", f"failed on this chunk ({escape(str(e))}), forwarding it", "ERROR")
+            return simproxy.FORWARD
+        if blocked_by is None:
+            return simproxy.FORWARD
+        refused[blocked_by] += 1
+        _log("block", f"connection refused by [bold]{escape(blocked_by)}[/]", "WARNING")
+        return simproxy.REFUSE
+
     try:
-        asyncio.run(_serve(rules, target_ip, target_port, local_ip, local_port, ipv6, counters))
+        asyncio.run(simproxy.serve(
+            target_ip, target_port, local_ip, local_port, ipv6, lambda _ends: judge, _log))
     except KeyboardInterrupt:
         _log("listener", "stopped", "WARNING")
-        if counters:
+        if refused:
             print()
-            for rule_id, count in sorted(counters.items(), key=lambda kv: -kv[1]):
+            for rule_id, count in refused.most_common():
                 print(f"  [bold]{escape(rule_id)}[/] refused {count} connection(s)")

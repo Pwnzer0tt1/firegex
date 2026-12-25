@@ -1,6 +1,5 @@
 from firegex.pyfilters.internals.data import DataStreamCtx
-from firegex.pyfilters.internals.exceptions import NotReadyToRun, StreamFullDrop, StreamFullReject
-from firegex.pyfilters.internals.models import FullStreamAction
+from firegex.pyfilters.internals.exceptions import NotReadyToRun
 
 class InternalTCPStream:
     def __init__(self,
@@ -32,29 +31,21 @@ class InternalTCPStream:
     
     @classmethod
     def _fetch_packet(cls, internal_data:DataStreamCtx, is_input:bool=False):
-        if internal_data.current_pkt is None or internal_data.current_pkt.is_stream is False:
+        packet, context = internal_data.current_pkt, internal_data.data_handler_context
+        if packet is None or not packet.is_stream or packet.is_input != is_input:
             raise NotReadyToRun()
-        if internal_data.current_pkt.is_input != is_input:
+        given_up = f"{cls.__name__}_carried"
+        if context.get(given_up):
             raise NotReadyToRun()
-        datahandler: TCPInputStream = internal_data.data_handler_context.get(cls, None)
-        if datahandler is None:
-            datahandler = cls(internal_data.current_pkt.data, internal_data.current_pkt.is_ipv6)
-            internal_data.data_handler_context[cls] = datahandler
+        stream: InternalTCPStream | None = context.get(cls)
+        if stream and stream.total_stream_size + len(packet.data) > internal_data.stream_max_size:
+            internal_data.stream_is_full(give_up=given_up)
+            stream = None
+        if stream is None:
+            stream = context[cls] = cls(packet.data, packet.is_ipv6)
         else:
-            if datahandler.total_stream_size+len(internal_data.current_pkt.data) > internal_data.stream_max_size:
-                match internal_data.full_stream_action:
-                    case FullStreamAction.FLUSH:
-                        datahandler = cls(internal_data.current_pkt.data, internal_data.current_pkt.is_ipv6)
-                        internal_data.data_handler_context[cls] = datahandler
-                    case FullStreamAction.REJECT:
-                        raise StreamFullReject()
-                    case FullStreamAction.DROP:
-                        raise StreamFullDrop()
-                    case FullStreamAction.ACCEPT:
-                        raise NotReadyToRun()
-            else:
-                datahandler._push_new_data(internal_data.current_pkt.data)
-        return datahandler
+            stream._push_new_data(packet.data)
+        return stream
 
 class TCPInputStream(InternalTCPStream):
     """

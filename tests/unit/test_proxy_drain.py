@@ -54,10 +54,14 @@ def test_it_goes_as_soon_as_its_last_connection_does(engine):
     build, said = engine
     gone = []
 
+    async def release():
+        gone.append(True)
+
+
     async def run():
         t = build(live=2)
         process = t.process
-        await t.retire(keep_filtering=True, then=lambda: gone.append(True))
+        await t.retire(keep_filtering=True, then=release)
         _report(t, 2)
         await asyncio.sleep(1.2)
         assert process.returncode is None, "killed while it still carried connections"
@@ -127,10 +131,14 @@ def test_an_engine_already_dead_is_simply_cleaned_up(engine):
     build, _ = engine
     gone = []
 
+    async def release():
+        gone.append(True)
+
+
     async def run():
         t = build(live=0)
         t.process.returncode = 1
-        await t.retire(keep_filtering=True, then=lambda: gone.append(True))
+        await t.retire(keep_filtering=True, then=release)
         assert not transports._draining
 
     asyncio.run(run())

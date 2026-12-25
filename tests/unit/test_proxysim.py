@@ -45,7 +45,8 @@ def refuse(req: HttpRequest):
 
 @pytest.fixture
 def echo():
-    """A service that answers with whatever it was sent. Returns its port."""
+    """A service that answers with whatever it was sent, and says goodbye when its client
+    has finished sending. Returns its port."""
     server = socket.socket()
     server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     server.bind(("127.0.0.1", free_port()))
@@ -55,6 +56,7 @@ def echo():
         try:
             while data := conn.recv(4096):
                 conn.sendall(data)
+            conn.sendall(b"goodbye")
         except OSError:
             pass
         finally:
@@ -107,6 +109,7 @@ def simulator(echo, tmp_path):
             except OSError:
                 return b""
 
+        ask.port, ask.file = port, path
         return ask
 
     yield _start
@@ -135,3 +138,41 @@ def test_an_http_filter_reads_requests_and_carries_what_is_not_http(simulator):
     # Not a refusal: `invalid_encoding_action` is ACCEPT unless the file says otherwise.
     garbage = b"\x16\x03\x01 not a request\r\n\r\n"
     assert ask(garbage) == garbage
+
+
+def test_a_client_that_has_finished_sending_still_gets_its_answer(simulator):
+    """One end finishing is not the end of the connection."""
+    ask = simulator(RAW)
+    with socket.create_connection(("127.0.0.1", ask.port), timeout=5) as conn:
+        conn.sendall(b"hello, ")
+        conn.shutdown(socket.SHUT_WR)
+        answer = b""
+        while data := conn.recv(4096):
+            answer += data
+    assert answer == b"hello, goodbye"
+
+
+def test_a_file_replaced_by_its_editor_is_loaded_again(simulator, tmp_path):
+    """Many editors save by putting a new file where the old one was, and watching the old
+    one sees its removal and nothing after it."""
+    ask = simulator(RAW)
+    assert ask(b"carrying OTHER") == b"carrying OTHER"
+    saved = tmp_path / "filter.py.new"
+    saved.write_text(RAW.replace("BLOCKME", "OTHER"))
+    saved.replace(ask.file)
+    deadline = time.time() + 20
+    while ask(b"carrying OTHER") != b"" or ask(b"carrying BLOCKME") != b"carrying BLOCKME":
+        assert time.time() < deadline, "the new code never came into force"
+        time.sleep(0.2)
+
+
+def test_a_filter_that_raised_is_asked_about_the_next_chunk(simulator):
+    """As firegex does: what it raised on goes through, and it is not switched off."""
+    ask = simulator(RAW.replace("    return REJECT", """    if b"RAISE" in packet.data:
+        raise ValueError("not this one")
+    return REJECT"""))
+    with socket.create_connection(("127.0.0.1", ask.port), timeout=5) as conn:
+        conn.sendall(b"RAISE")
+        assert conn.recv(4096) == b"RAISE"
+        conn.sendall(b"BLOCKME")
+        assert conn.recv(4096) == b""

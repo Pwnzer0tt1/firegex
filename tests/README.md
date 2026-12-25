@@ -56,7 +56,7 @@ that is only in one of them is an error rather than a silent no-op.
 
 | Directory | Needs a running instance | What it covers |
 |---|---|---|
-| `unit/` | no | `firegex.regex` against libhs, the `firegex.pyfilters` models and knobs, and the address-to-nftables translation in the backend's own modules |
+| `unit/` | no | `firegex.regex` against libhs, the `firegex.pyfilters` models and knobs, the backend's own modules (the address-to-nftables translation, statistics, validation), and what `run.py` writes and asks Docker for |
 | `integration/` | yes | the product: both network layers, both filter kinds, TLS, UDP, IPv6, the hand-off, addresses on a running service, statistics, logs, limits, resilience |
 | `standalone/` | yes, and it restarts it | settings that are only read at process startup, so the test has to bounce the instance itself — **not** collected by default |
 | `helpers/` | — | the API client, the stand-in services, certificates, and the traffic channel |

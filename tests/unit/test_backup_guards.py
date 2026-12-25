@@ -11,6 +11,7 @@ and covers the cases nobody would stage against a running firewall.
 """
 
 import re
+import sqlite3
 from pathlib import Path
 
 import pytest
@@ -144,6 +145,48 @@ def test_a_dry_run_loads_nothing_and_still_finds_what_would_fail(tmp_path):
     with pytest.raises(Exception):
         db.load({"things": [{"id": "bad", "v": "not allowed"}]}, dry_run=True)
     assert db.query("SELECT * FROM things;") == [{"id": "kept", "v": "a"}]
+    db.disconnect()
+
+
+def test_a_database_that_is_only_busy_is_not_wiped(tmp_path):
+    """A schema that has changed is answered by deleting the file, and *anything* going wrong
+    while asking was read as one: a `run.py config` holding the lock at the wrong moment
+    was enough to lose every service, and the password with them."""
+    path = str(tmp_path / "busy.db")
+    schema = {"things": {"id": "INT PRIMARY KEY"}}
+    db = SQLite(path, schema)
+    db.init()
+    db.query("INSERT INTO things (id) VALUES (1);")
+    db.disconnect()
+
+    other = sqlite3.connect(path)
+    other.execute("BEGIN EXCLUSIVE")
+    busy = SQLite(path, schema)
+    connect = busy.connect
+
+    def impatient():
+        connect()
+        busy.conn.execute("PRAGMA busy_timeout = 1;")
+
+    busy.connect = impatient
+    with pytest.raises(sqlite3.OperationalError, match="locked"):
+        busy.init()
+    busy.disconnect()
+    other.rollback()
+    other.close()
+
+    db.init()
+    assert db.query("SELECT * FROM things;") == [{"id": 1}], "the database was wiped"
+    db.disconnect()
+
+
+@pytest.mark.parametrize("held", ["", "this is not a database, whatever it is called"])
+def test_a_file_holding_no_schema_is_made_anew(tmp_path, held):
+    path = tmp_path / "new.db"
+    path.write_text(held)
+    db = SQLite(str(path), {"things": {"id": "INT PRIMARY KEY"}})
+    db.init()
+    assert db.query("SELECT * FROM things;") == []
     db.disconnect()
 
 

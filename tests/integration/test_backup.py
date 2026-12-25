@@ -12,7 +12,8 @@ import time
 
 import pytest
 
-from integration.conftest import SETTLE, add_python_filter, add_regex_filter, start_and_settle
+from integration.conftest import (SETTLE, Layer, add_python_filter, add_regex_filter,
+                                  start_and_settle)
 from helpers.firegexapi import FiregexAPI
 from helpers.traffic import Channel
 
@@ -234,3 +235,56 @@ def test_an_import_leaves_no_code_behind_from_after_the_backup(api, service):
     assert files <= used, f"filter files nothing refers to: {sorted(files - used)}"
     kept = set(backup.get("service_filters", {})) & used
     assert kept <= files, "the code of a filter in the backup was lost"
+
+
+# --- the reset beside it --------------------------------------------------------------
+
+
+def test_a_reset_that_keeps_the_settings_loses_none_of_them(api, protected):
+    """Rebuilding the rules is what it is for: every service running before it runs after
+    it, filtering, and nothing that was configured is touched."""
+    service_id, server, port = protected(Layer("proxy"), name="reset")
+    add_regex_filter(api, service_id, "RESET_RX")
+    start_and_settle(api, service_id)
+    channel = Channel(server, port)
+    assert channel.is_blocked(b"carrying RESET_RX")
+    chain, firewall = api.services_filters(service_id), api.firewall_rules()
+
+    assert api.reset(delete=False)
+    time.sleep(SETTLE)
+
+    assert api.services_get(service_id)["status"] == "active", "the reset stopped a service"
+    assert channel.gets_through(b"harmless"), "the service does not answer after the reset"
+    assert channel.is_blocked(b"carrying RESET_RX"), "the filter is not back in the path"
+    assert [f["filter_id"] for f in api.services_filters(service_id)] == \
+        [f["filter_id"] for f in chain]
+    assert api.firewall_rules() == firewall
+
+
+def test_a_reset_that_deletes_leaves_nothing_behind(api, protected, fg_password, auth_enabled):
+    """Services, filter files, the password and every session: what is left is an instance
+    asking for its first password. The backup taken before it brings the rest back."""
+    if not auth_enabled:
+        pytest.skip("there is no password to delete on this instance")
+    service_id, server, port = protected(Layer("proxy"), name="wipe")
+    add_python_filter(api, service_id, TWO_FUNCTIONS, name="python")
+    start_and_settle(api, service_id)
+    channel = Channel(server, port)
+    assert channel.is_blocked(b"carrying PYBLOCK")
+    backup = api.export_backup()
+    try:
+        assert api.reset(delete=True)
+        status = api.status()
+        assert status["status"] == "init", "the password outlived the reset"
+        assert not status["loggined"], "a session signed before the reset is still good"
+        assert channel.gets_through(b"carrying PYBLOCK"), "something is still filtering"
+        assert api.set_password(fg_password)
+        assert api.services_list() == []
+        assert api.firewall_rules()["rules"] == []
+        assert not api.export_backup().get("service_filters"), "filter code was left on disk"
+    finally:
+        if api.status()["status"] == "init":
+            api.set_password(fg_password)
+        assert api.import_backup(backup), "the configuration was not put back"
+    time.sleep(SETTLE)
+    assert channel.is_blocked(b"carrying PYBLOCK"), "the restored service does not filter"

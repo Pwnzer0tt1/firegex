@@ -24,12 +24,10 @@ def _start_tcp_server(port, server_queue: Queue, peer_queue: Queue, ipv6, verbos
         # the under-2048-bit one that exists to prove firegex still protects a service
         # carrying one. The distribution's policy would refuse to load it otherwise.
         tls_context.set_ciphers("DEFAULT:@SECLEVEL=1")
-        with tempfile.NamedTemporaryFile(mode="w", suffix=".crt", delete=False) as cert_file, \
-             tempfile.NamedTemporaryFile(mode="w", suffix=".key", delete=False) as key_file:
-            cert_file.write(tls_cert)
-            key_file.write(tls_key)
-            cert_path, key_path = cert_file.name, key_file.name
-        tls_context.load_cert_chain(cert_path, key_path)
+        with tempfile.NamedTemporaryFile(mode="w", suffix=".pem") as material:
+            material.write(tls_cert + tls_key)
+            material.flush()
+            tls_context.load_cert_chain(material.name)
 
     if listening is not None:
         listening.set()

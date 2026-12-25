@@ -71,7 +71,7 @@ def restart():
 
     yield _restart
 
-    _restart(allowed_ips="", unsafe_disable_auth=False)
+    _restart(allowed_ips="", proxy_ip_header="", unsafe_disable_auth=False)
 
 
 @pytest.fixture(scope="session", autouse=True)

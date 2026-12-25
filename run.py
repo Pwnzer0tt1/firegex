@@ -2,19 +2,38 @@
 
 from __future__ import annotations
 import argparse
-import sys
-import platform
-import os
-import multiprocessing
-import subprocess
 import getpass
-import tarfile
 import hashlib
+import json
+import multiprocessing
+import os
+import platform
+import re
 import secrets
 import shlex
+import socket
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+import urllib.request
 
 pref = "\033["
 reset = f"{pref}0m"
+
+IMAGE = "ghcr.io/pwnzer0tt1/firegex"
+RELEASES = "https://github.com/Pwnzer0tt1/firegex/releases"
+VOLUME = "firegex_firegex_data"
+DB_IN_INSTANCE = "/execute/db/firegex.db"
+
+#: The host's sysctls firegex sets, and the name each is mounted under in /sys_host.
+HOST_SYSCTLS = {
+    f"/proc/sys/{name.replace('.', '/')}": f"/sys_host/{name}"
+    for name in ("net.ipv4.conf.all.route_localnet", "net.ipv4.ip_forward",
+                 "net.ipv4.conf.all.forwarding", "net.ipv6.conf.all.forwarding")
+}
+
 class g:
     composefile = ".firegex-compose.yml"
     configfile = ".firegex-conf.json"
@@ -22,6 +41,7 @@ class g:
     standalone_mode = False
     rootfs_path = "./firegexfs"
     pid_file = "./.firegex-standalone.pid"
+    log_file = "./.firegex-standalone.log"
     docker_sudo = False
 os.chdir(os.path.dirname(os.path.realpath(__file__)))
 
@@ -42,63 +62,40 @@ class colors:
     cyan = "36m"
     white = "37m"
 
-def hash_psw(psw: str):
-    salt = secrets.token_hex(32)
-    return hashlib.pbkdf2_hmac("sha256", psw.encode(), salt.encode(), 500_000).hex()+"-"+salt
-
 def puts(text, *args, color=colors.white, is_bold=False, **kwargs):
     print(f'{pref}{1 if is_bold else 0};{color}' + text + reset, *args, **kwargs)
 
 def sep(): puts("-----------------------------------", is_bold=True)
 
-def dict_to_yaml(data, indent_spaces:int=4, base_indent:int=0, additional_spaces:int=0, add_text_on_dict:str|None=None):
-    yaml = ''
-    spaces = ' '*((indent_spaces*base_indent)+additional_spaces)
-    if isinstance(data, dict):
-        for key, value in data.items():
-            if add_text_on_dict is not None:
-                spaces_len = len(spaces)-len(add_text_on_dict)
-                spaces = (' '*max(spaces_len, 0))+add_text_on_dict
-                add_text_on_dict = None
-            if isinstance(value, dict) or isinstance(value, list):
-                yaml += f"{spaces}{key}:\n"
-                yaml += dict_to_yaml(value, indent_spaces=indent_spaces, base_indent=base_indent+1, additional_spaces=additional_spaces)
-            else:
-                yaml += f"{spaces}{key}: {value}\n"
-            spaces = ' '*((indent_spaces*base_indent)+additional_spaces)
-    elif isinstance(data, list):
-        for item in data:
-            if isinstance(item, dict):
-                yaml += dict_to_yaml(item, indent_spaces=indent_spaces, base_indent=base_indent, additional_spaces=additional_spaces+2, add_text_on_dict="- ")
-            elif isinstance(item, list):
-                yaml += dict_to_yaml(item, indent_spaces=indent_spaces, base_indent=base_indent+1, additional_spaces=additional_spaces)
-            else:
-                yaml += f"{spaces}- {item}\n"
-    else:
-        yaml += f"{data}\n"
-    return yaml
+def fail(text):
+    puts(text, color=colors.red)
+    sys.exit(1)
 
-def cmd_check(program, get_output=False, print_output=False, no_stderr=False):
-    if get_output:
-        return subprocess.getoutput(program)
-    if print_output:
-        return subprocess.call(program, shell=True) == 0
-    return subprocess.call(program, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL if no_stderr else subprocess.STDOUT, shell=True) == 0
+def hash_psw(psw: str):
+    salt = secrets.token_hex(32)
+    return hashlib.pbkdf2_hmac("sha256", psw.encode(), salt.encode(), 500_000).hex()+"-"+salt
 
-def composecmd(cmd, composefile=None):
-    if composefile:
-        cmd = f"-f {composefile} {cmd}"
-    sudo = "sudo " if g.docker_sudo else ""
-    if cmd_check(f"{sudo}docker compose --version"):
-        return subprocess.run(f"{sudo}docker compose -p firegex {cmd}", shell=True)
-    elif cmd_check(f"{sudo}docker-compose --version"):
-        return subprocess.run(f"{sudo}docker-compose -p firegex {cmd}", shell=True)
-    else:
-        puts("Docker compose not found! please install docker compose!", color=colors.red)
+# --- the settings, and the command line ---------------------------------------
 
-def check_already_running():
-    sudo = "sudo " if g.docker_sudo else ""
-    return "firegex" in cmd_check(f'{sudo}docker ps --filter "name=^firegex$"', get_output=True)
+#: What .firegex-conf.json holds, until somebody says otherwise. An option given once is
+#: what later runs start from.
+DEFAULTS = {
+    "port": 4444,
+    # any allow to bind service also on ipv6 (see the main of backend to understand why)
+    "host": "any",
+    "socket_dir": None,
+    # Below one is one thread per core.
+    "threads": 0,
+    "allowed_ips": None,
+    "proxy_ip_header": None,
+    "unsafe_disable_auth": False,
+    # Anything the engine or the backend reads straight out of the environment and run.py
+    # has no opinion about: the filter deadline, the stream size cap. Kept here because
+    # run.py **rewrites** the compose file on every start, so a variable hand-edited into
+    # it is gone by the next one — which is what the documentation telling an operator to
+    # set an engine variable "in the container's environment" silently ran into.
+    "env": {},
+}
 
 #: What run.py sets for itself. An override here would either be silently overwritten or
 #: silently win depending on which list is read first, so it is refused by name — the
@@ -110,26 +107,22 @@ MANAGED_ENV = {
 
 
 def merge_env(stored, given):
-    """Fold `KEY=VALUE` arguments into what is already stored.
+    """Fold KEY=VALUE arguments into what is already stored.
 
-    `KEY=VALUE` sets one and `KEY=` removes it; everything else is kept, because these
-    are settings an operator writes once and does not retype, and a bare `run.py start`
+    KEY=VALUE sets one and KEY= removes it; everything else is kept, because these are
+    settings an operator writes once and does not retype, and a bare "run.py start"
     inherits the rest of its flags the same way.
     """
-    out = dict(stored or {})
-    for item in given or []:
-        if "=" not in item:
-            puts(f"Error: --env takes KEY=VALUE, not {item!r}", color=colors.red)
-            exit(1)
-        key, value = item.split("=", 1)
+    out = dict(stored)
+    for item in given:
+        key, separator, value = item.partition("=")
         key = key.strip()
+        if not separator:
+            fail(f"Error: --env takes KEY=VALUE, not {item!r}")
         if not key:
-            puts("Error: --env needs a variable name before the '='", color=colors.red)
-            exit(1)
+            fail("Error: --env needs a variable name before the '='")
         if key in MANAGED_ENV:
-            puts(f"Error: {key} is set by run.py itself — use its own option instead",
-                 color=colors.red)
-            exit(1)
+            fail(f"Error: {key} is set by run.py itself — use its own option instead")
         if value == "":
             out.pop(key, None)
         else:
@@ -137,439 +130,229 @@ def merge_env(stored, given):
     return out
 
 
+def port_number(value) -> int:
+    port = int(value)
+    if not 1 <= port <= 65535:
+        raise argparse.ArgumentTypeError(f"{port} is not a port: it has to be between 1 and 65535")
+    return port
+
+
 def load_config():
-    """Load configuration from .firegex-conf.json"""
-    import json
-    default_config = {
-        "port": 4444,
-        # any allow to bind service also on ipv6 (see the main of backend to understand why)
-        "host": "any",
-        "socket_dir": None,
-        "allowed_ips": None,
-        "proxy_ip_header": None,
-        "unsafe_disable_auth": False,
-        # Anything the engine or the backend reads straight out of the environment and
-        # run.py has no opinion about: the filter deadline, the stream size cap. Kept here because run.py **rewrites** the compose file on
-        # every start, so a variable hand-edited into it is gone by the next one — which
-        # is what the documentation telling an operator to set an engine variable
-        # "in the container's environment" silently ran into.
-        "env": {},
-    }
-    
+    """The stored settings, with the default for whatever is missing or unusable."""
+    config = {}
     if os.path.isfile(g.configfile):
         try:
-            with open(g.configfile, 'r') as f:
+            with open(g.configfile) as f:
                 config = json.load(f)
-                # Ensure all required keys exist
-                for key, value in default_config.items():
-                    if key not in config:
-                        config[key] = value
-                # port/host always need a concrete value: a stale/explicit null in the
-                # config file (unlike socket_dir/allowed_ips/proxy_ip_header, which are
-                # legitimately optional) must fall back to the default, not stay None.
-                if config.get("port") is None:
-                    config["port"] = default_config["port"]
-                if config.get("host") is None:
-                    config["host"] = default_config["host"]
-                if not isinstance(config.get("env"), dict):
-                    config["env"] = {}
-                return config
-        except (json.JSONDecodeError, IOError) as e:
+        except (ValueError, OSError) as e:
             puts(f"Warning: Failed to load config file {g.configfile}: {e}", color=colors.yellow)
             puts("Using default configuration", color=colors.yellow)
-    
-    return default_config
+    # A null is a value for the settings that are optional, and nothing for the others.
+    config = {**DEFAULTS, **{key: value for key, value in config.items() if value is not None}}
+    if not isinstance(config["env"], dict):
+        config["env"] = {}
+    try:
+        config["port"] = port_number(config["port"])
+    except (argparse.ArgumentTypeError, TypeError, ValueError):
+        puts(f"Warning: {config['port']!r} in {g.configfile} is not a port, "
+             f"using {DEFAULTS['port']}", color=colors.yellow)
+        config["port"] = DEFAULTS["port"]
+    return config
+
 
 def save_config(config):
-    """Save configuration to .firegex-conf.json"""
-    import json
     try:
         with open(g.configfile, 'w') as f:
             json.dump(config, f, indent=2)
-        return True
-    except IOError as e:
-        puts(f"Warning: Failed to save config file {g.configfile}: {e}", color=colors.yellow)
-        return False
+    except OSError as e:
+        fail(f"Failed to save the configuration to {g.configfile}: {e}")
 
-def gen_args(args_to_parse: list[str]|None = None):                     
-    
-    # Load configuration
+
+def gen_args(argv: list[str]):
     config = load_config()
-    
-    #Main parser
+
+    def add_place(parser):
+        """Where the interface is."""
+        parser.add_argument('--port', "-p", type=port_number, help=f'Port where open the web service of the firewall (stored: {config["port"]})')
+        parser.add_argument('--host', help=f'Host IP address to bind the service to (stored: {config["host"]})')
+        parser.add_argument('--socket-dir', help=f'Listen on socket_dir/firegex.sock instead of TCP (stored: {config["socket_dir"]})')
+
+    def add_settings(parser):
+        """Every option that is stored. None of them has a default: what is not given is
+        what the configuration already says."""
+        add_place(parser)
+        parser.add_argument('--threads', "-t", type=int, help=f'Number of threads started for each service/utility, 0 for one per core (stored: {config["threads"]})')
+        parser.add_argument('--env', '-e', action='append', metavar='KEY=VALUE', default=[], help='Extra environment variable for the firegex container, as KEY=VALUE (repeatable; KEY= removes one). For what the engine reads straight out of its environment, such as FGEX_PROXY_FILTER_TIMEOUT_MS. Stored, so later runs keep it.')
+        parser.add_argument('--allowed-ips', help=f'Comma-separated list of CIDR addresses allowed to contact firegex (stored: {config["allowed_ips"]})')
+        parser.add_argument('--proxy-ip-header', help=f'Header name to read the client IP from (stored: {config["proxy_ip_header"]})')
+        parser.add_argument('--unsafe-disable-auth', action=argparse.BooleanOptionalAction, help='UNSAFE: disable Firegex password/JWT authentication, making every request that reaches firegex a full administrator (for a trusted reverse proxy only)')
+
     parser = argparse.ArgumentParser(description="Firegex Manager")
-    parser.add_argument('--clear', dest="bef_clear", required=False, action="store_true", help='Delete docker volume associated to firegex resetting all the settings', default=False)
-    parser.add_argument('--standalone', required=False, action="store_true", help='Force standalone mode', default=False)
+    parser.add_argument('--clear', action="store_true", help='Delete docker volume associated to firegex resetting all the settings')
+    parser.add_argument('--standalone', action="store_true", help='Force standalone mode')
+    commands = parser.add_subparsers(dest="command", help="Command to execute [Default start if not running]")
 
-    subcommands = parser.add_subparsers(dest="command", help="Command to execute [Default start if not running]")
-    
-    #Compose Command
-    parser_compose = subcommands.add_parser('compose', help='Run docker compose command')
-    parser_compose.add_argument('compose_args', nargs=argparse.REMAINDER, help='Arguments to pass to docker compose', default=[])
-    
-    #Start Command
-    parser_start = subcommands.add_parser('start', help='Start the firewall')
-    parser_start.add_argument('--threads', "-t", type=int, required=False, help='Number of threads started for each service/utility', default=-1)
-    parser_start.add_argument('--startup-psw','-P', required=False, help='Insert password in the startup screen of firegex', type=str, default=None)
-    parser_start.add_argument('--psw-on-web', required=False, help='Setup firegex password on the web interface', action="store_true", default=False)
-    parser_start.add_argument('--port', "-p", type=int, required=False, help=f'Port where open the web service of the firewall (default from config: {config["port"]})', default=config["port"])
-    parser_start.add_argument('--host', required=False, help=f'Host IP address to bind the service to (default from config: {config["host"]})', default=config["host"])
-    parser_start.add_argument('--socket-dir', required=False, type=str, help=f'Listen on socket_dir/firegex.sock instead of TCP (default from config: {config["socket_dir"]})', default=config["socket_dir"])
-    parser_start.add_argument('--env', '-e', required=False, action='append', metavar='KEY=VALUE', default=None, help='Extra environment variable for the firegex container, as KEY=VALUE (repeatable; KEY= removes one). For what the engine reads straight out of its environment, such as FGEX_PROXY_FILTER_TIMEOUT_MS. Stored, so later runs keep it.')
-    parser_start.add_argument('--allowed-ips', required=False, type=str, help=f'Comma-separated list of CIDR addresses allowed to contact firegex (default from config: {config.get("allowed_ips")})', default=config.get("allowed_ips"))
-    parser_start.add_argument('--proxy-ip-header', required=False, type=str, help=f'Header name to read the client IP from (default from config: {config.get("proxy_ip_header")})', default=config.get("proxy_ip_header"))
-    parser_start.add_argument('--unsafe-disable-auth', action=argparse.BooleanOptionalAction, default=config.get("unsafe_disable_auth", False), help='UNSAFE: disable Firegex password/JWT authentication, making every request that reaches firegex a full administrator (for a trusted reverse proxy only)')
-    parser_start.add_argument('--logs', required=False, action="store_true", help='Show firegex logs', default=False)
-    parser_start.add_argument('--version', '-v', required=False, type=str , help='Version of the firegex image to use', default=None)
-    parser_start.add_argument('--prebuilt', required=False, action="store_true", help='Use prebuilt docker image', default=False)
-    parser_start.add_argument('--standalone', required=False, action="store_true", help='Force standalone mode', default=False)
+    def command(name, help):
+        added = commands.add_parser(name, help=help)
+        # Suppressed: with a default of its own, a command undid the same flag given
+        # before it, and "run.py --standalone stop" was not standalone.
+        added.add_argument('--standalone', action="store_true", default=argparse.SUPPRESS, help='Force standalone mode')
+        return added
 
-    #Stop Command
-    parser_stop = subcommands.add_parser('stop', help='Stop the firewall')
-    parser_stop.add_argument('--clear', required=False, action="store_true", help='Delete docker volume associated to firegex resetting all the settings', default=False)
-    parser_stop.add_argument('--standalone', required=False, action="store_true", help='Force standalone mode', default=False)
-    
-    parser_restart = subcommands.add_parser('restart', help='Restart the firewall')
-    parser_restart.add_argument('--port', "-p", type=int, required=False, help=f'Port where open the web service of the firewall (default from config: {config["port"]})', default=config["port"])
-    parser_restart.add_argument('--host', required=False, help=f'Host IP address to bind the service to (default from config: {config["host"]})', default=config["host"])
-    parser_restart.add_argument('--socket-dir', required=False, type=str, help=f'Listen on socket_dir/firegex.sock instead of TCP (default from config: {config["socket_dir"]})', default=config["socket_dir"])
-    parser_restart.add_argument('--env', '-e', required=False, action='append', metavar='KEY=VALUE', default=None, help='Extra environment variable for the firegex container, as KEY=VALUE (repeatable; KEY= removes one). For what the engine reads straight out of its environment, such as FGEX_PROXY_FILTER_TIMEOUT_MS. Stored, so later runs keep it.')
-    parser_restart.add_argument('--allowed-ips', required=False, type=str, help=f'Comma-separated list of CIDR addresses allowed to contact firegex (default from config: {config.get("allowed_ips")})', default=config.get("allowed_ips"))
-    parser_restart.add_argument('--proxy-ip-header', required=False, type=str, help=f'Header name to read the client IP from (default from config: {config.get("proxy_ip_header")})', default=config.get("proxy_ip_header"))
-    parser_restart.add_argument('--unsafe-disable-auth', action=argparse.BooleanOptionalAction, default=config.get("unsafe_disable_auth", False), help='UNSAFE: disable Firegex password/JWT authentication, making every request that reaches firegex a full administrator (for a trusted reverse proxy only)')
-    parser_restart.add_argument('--logs', required=False, action="store_true", help='Show firegex logs', default=False)
-    parser_restart.add_argument('--standalone', required=False, action="store_true", help='Force standalone mode', default=False)
-    
-    #Status Command
-    parser_status = subcommands.add_parser('status', help='Show firewall status')
-    parser_status.add_argument('--port', "-p", type=int, required=False, help=f'Port where open the web service of the firewall (default from config: {config["port"]})', default=config["port"])
-    parser_status.add_argument('--host', required=False, help=f'Host IP address to bind the service to (default from config: {config["host"]})', default=config["host"])
-    parser_status.add_argument('--socket-dir', required=False, type=str, help=f'Listen on socket_dir/firegex.sock instead of TCP (default from config: {config["socket_dir"]})', default=config["socket_dir"])
-    parser_status.add_argument('--standalone', required=False, action="store_true", help='Force standalone mode', default=False)
-    
-    #Config Command
-    parser_config = subcommands.add_parser('config', help='Manage configuration settings')
-    parser_config.add_argument('--port', "-p", type=int, required=False, help='Set default port for web service')
-    parser_config.add_argument('--host', required=False, help='Set default host IP address to bind the service to')
-    parser_config.add_argument('--socket-dir', required=False, type=str, help=f'Listen on socket_dir/firegex.sock instead of TCP (default from config: {config["socket_dir"]})', default=None)
-    parser_config.add_argument('--password', required=False, type=str, nargs='?', const='', help='Change the password of the firewall (omit the value to be prompted for it interactively)')
-    parser_config.add_argument('--env', '-e', required=False, action='append', metavar='KEY=VALUE', default=None, help='Extra environment variable for the firegex container, as KEY=VALUE (repeatable; KEY= removes one). For what the engine reads straight out of its environment, such as FGEX_PROXY_FILTER_TIMEOUT_MS. Stored, so later runs keep it.')
-    parser_config.add_argument('--allowed-ips', required=False, type=str, help=f'Comma-separated list of CIDR addresses allowed to contact firegex (default from config: {config.get("allowed_ips")})', default=None)
-    parser_config.add_argument('--proxy-ip-header', required=False, type=str, help=f'Header name to read the client IP from (default from config: {config.get("proxy_ip_header")})', default=None)
-    parser_config.add_argument('--unsafe-disable-auth', action=argparse.BooleanOptionalAction, default=None, help='UNSAFE: turn Firegex password/JWT authentication off or back on, on the running instance and for the next start')
-    parser_config.add_argument('--keep-auth-disabled', required=False, action="store_true", default=False, help='With --password: store the new password without turning authentication back on (for an instance kept open behind a trusted reverse proxy)')
-    parser_config.add_argument('--show', required=False, action="store_true", help='Show current configuration', default=False)
-    args = parser.parse_args(args=args_to_parse)
-    
-    if "version" in args and args.version and g.build:
-        puts("The version argument is not used when the image is built from the Dockerfile", color=colors.yellow)
-        puts("The version will be ignored", color=colors.yellow)
-    
-    if "version" not in args or not args.version:
-        args.version = "latest"
-    
-    if "prebuilt" in args and args.prebuilt:
+    compose = commands.add_parser('compose', help='Run docker compose command')
+    compose.add_argument('compose_args', nargs=argparse.REMAINDER, help='Arguments to pass to docker compose')
+
+    start = command('start', 'Start the firewall')
+    add_settings(start)
+    start.add_argument('--startup-psw','-P', help='Insert password in the startup screen of firegex')
+    start.add_argument('--psw-on-web', action="store_true", help='Setup firegex password on the web interface')
+    start.add_argument('--logs', action="store_true", help='Show firegex logs')
+    start.add_argument('--version', '-v', default="latest", help='Version of firegex to use, when it is not built from source')
+    start.add_argument('--prebuilt', action="store_true", help='Use prebuilt docker image')
+
+    stop = command('stop', 'Stop the firewall')
+    stop.add_argument('--clear', action="store_true", default=argparse.SUPPRESS, help='Delete docker volume associated to firegex resetting all the settings')
+
+    restart = command('restart', 'Restart the firewall')
+    add_settings(restart)
+    restart.add_argument('--logs', action="store_true", help='Show firegex logs')
+
+    status = command('status', 'Show firewall status')
+    add_place(status)
+
+    configure = command('config', 'Manage configuration settings')
+    add_settings(configure)
+    configure.add_argument('--password', nargs='?', const='', help='Change the password of the firewall (omit the value to be prompted for it interactively)')
+    configure.add_argument('--keep-auth-disabled', action="store_true", help='With --password: store the new password without turning authentication back on (for an instance kept open behind a trusted reverse proxy)')
+    configure.add_argument('--show', action="store_true", help='Show current configuration')
+
+    args = parser.parse_args(argv)
+    if args.command is None and not args.clear:
+        return gen_args(["start", *argv])
+    if args.clear and args.command not in (None, "start", "stop"):
+        parser.error("--clear goes with 'start', with 'stop' or by itself")
+    # What not every command has an option for.
+    for name, absent in (("startup_psw", None), ("psw_on_web", False), ("logs", False),
+                         ("version", "latest"), ("prebuilt", False)):
+        setattr(args, name, getattr(args, name, absent))
+    if args.prebuilt:
         g.build = False
-    
-    if "psw_on_web" not in args:
-        args.psw_on_web = False
-    
-    if "startup_psw" not in args:
-        args.startup_psw = None
-    
-    if "clear" not in args:
-        args.clear = False
-    
-    if "standalone" not in args:
-        args.standalone = False
-    
-    if "threads" not in args or args.threads < 1:
-        args.threads = multiprocessing.cpu_count()
-    
-    # Use config values as fallback, but allow command line to override
-    if "command" in args and args.command != "config":
-        if "port" not in args or args.port is None or args.port < 1:
-            args.port = config["port"]
 
-        if "host" not in args or args.host is None:
-            args.host = config["host"]
-
-        if "socket_dir" not in args or args.socket_dir is None:
-            args.socket_dir = config["socket_dir"]
-    
-    # Save configuration if values were specified via command line and differ from config
-    config_changed = False
-    if hasattr(args, 'port') and args.port is not None and args.port != config["port"]:
-        config["port"] = args.port
-        config_changed = True
-    if hasattr(args, 'host') and args.host is not None and args.host != config["host"]:
-        config["host"] = args.host
-        config_changed = True
-    if hasattr(args, 'socket_dir') and args.socket_dir is not None and args.socket_dir != config["socket_dir"]:
-        config["socket_dir"] = args.socket_dir
-        config_changed = True
-    if hasattr(args, 'allowed_ips') and args.allowed_ips is not None and args.allowed_ips != config.get("allowed_ips"):
-        config["allowed_ips"] = args.allowed_ips
-        config_changed = True
-    if hasattr(args, 'proxy_ip_header') and args.proxy_ip_header is not None and args.proxy_ip_header != config.get("proxy_ip_header"):
-        config["proxy_ip_header"] = args.proxy_ip_header
-        config_changed = True
-    if getattr(args, 'unsafe_disable_auth', None) is not None and args.unsafe_disable_auth != config.get("unsafe_disable_auth", False):
-        config["unsafe_disable_auth"] = args.unsafe_disable_auth
-        config_changed = True
-    if getattr(args, 'env', None):
-        merged = merge_env(config.get("env"), args.env)
-        if merged != config.get("env", {}):
-            config["env"] = merged
-            config_changed = True
-    # On every command, not only the ones that can change it: the compose file is written
-    # from `args`, and a `restart` that dropped these would be a restart that quietly
-    # unset them.
-    args.env_vars = dict(config.get("env") or {})
-    
-    if config_changed:
-        save_config(config)
-    
-    if args.command is None:
-        if not args.clear:
-            return gen_args(["start", *sys.argv[1:]])
-    
-    args.clear = args.bef_clear or args.clear
-
+    args.given = {name: value for name in DEFAULTS
+                  if (value := getattr(args, name, None)) not in (None, [])}
+    settings = {**config, **args.given,
+                "env": merge_env(config["env"], args.given.get("env", ()))}
+    if args.command in ("start", "restart", "config") and settings != config:
+        save_config(settings)
+    # On every command, not only the ones that can change them: the compose file is
+    # written from here, and a "compose up" that dropped the allowlist or the environment
+    # would be one that quietly unset them.
+    for name in DEFAULTS:
+        setattr(args, name, settings[name])
     return args
 
-args = gen_args()
+args = gen_args(sys.argv[1:])
+
+# --- what both ways of running it share ----------------------------------------
 
 def get_git_version() -> str | None:
-    import os
-    import re
+    """The newest tag of a clone of the main branch, read without needing git."""
+    def parse_version(tag):
+        return tuple(int(part) for part in re.findall(r"\d+", tag))
 
-    def parse_version(v):
-        v = v.lstrip("v")
-        parts = re.split(r'[^0-9]+', v)
-        return tuple(int(p) if p.isdigit() else 0 for p in parts if p)
-
-    def find_git_dir(start_path):
-        current = start_path
-        while current and current != "/" and current != "":
-            gd = os.path.join(current, ".git")
-            if os.path.isdir(gd):
-                return gd
-            parent = os.path.dirname(current)
-            if parent == current:
-                break
-            current = parent
-        return None
-
+    tags = set()
     try:
-        git_dir = find_git_dir(os.path.abspath(os.path.dirname(__file__)))
-        if not git_dir:
-            return None
-            
-        branch = None
-        with open(os.path.join(git_dir, "HEAD"), "r") as f:
-            head = f.read().strip()
-            if head.startswith("ref: refs/heads/"):
-                branch = head.split("ref: refs/heads/")[1]
-                
-        if branch != "main":
-            return None
-            
-        tags = []
-        try:
-            with open(os.path.join(git_dir, "packed-refs"), "r") as f:
-                for line in f:
-                    if " refs/tags/" in line:
-                        tags.append(line.strip().split(" refs/tags/")[1])
-        except Exception:
-            pass
-            
-        tags_dir = os.path.join(git_dir, "refs", "tags")
-        try:
-            for root, _, files in os.walk(tags_dir):
-                for file in files:
-                    tags.append(os.path.relpath(os.path.join(root, file), tags_dir).replace(os.path.sep, "/"))
-        except Exception:
-            pass
-            
-        version_tags = [t for t in set(tags) if any(c.isdigit() for c in t)]
-        if version_tags:
-            return max(version_tags, key=parse_version)
-    except Exception:
-        pass
-    return None
+        with open(".git/HEAD") as f:
+            if f.read().strip() != "ref: refs/heads/main":
+                return None
+        for root, _, files in os.walk(".git/refs/tags"):
+            tags.update(os.path.relpath(os.path.join(root, name), ".git/refs/tags") for name in files)
+        with open(".git/packed-refs") as f:
+            tags.update(line.strip().split(" refs/tags/")[1] for line in f if " refs/tags/" in line)
+    except OSError:
+        pass  # not a clone, or one with nothing packed
+    return max((tag for tag in tags if parse_version(tag)), key=parse_version, default=None)
 
 def is_linux():
     return "linux" in sys.platform and 'microsoft-standard' not in platform.uname().release
 
+def is_root():
+    return os.geteuid() == 0
+
+def sudo() -> list[str]:
+    return [] if is_root() else ["sudo"]
+
+def succeeds(*cmd: str) -> bool:
+    try:
+        return subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
+    except OSError:
+        return False
+
 def get_web_interface_url():
     if args.socket_dir:
         return os.path.join(args.socket_dir, "firegex.sock")
-    
-    display_host = "localhost" if args.host == "0.0.0.0" else args.host
-    return f"http://{display_host}:{args.port}"
+    host = "localhost" if args.host in ("any", "0.0.0.0", "::") else args.host
+    return f"http://{f'[{host}]' if ':' in host else host}:{args.port}"
 
-def compose_env(key: str, value) -> str:
-    """One operator-supplied `KEY=VALUE` for the compose file, as compose will read it back.
-
-    Quoted, because `dict_to_yaml` writes scalars as they come and this value is the
-    operator's: a `: ` in it made the entry a mapping compose refuses, and a ` #` cut it
-    short as a comment. And every `$` doubled, because compose interpolates variables in its
-    own file — a value naming `$HOME` would have arrived as a path. The standalone start
-    passes the same entries through `shlex.quote` for the neighbouring reason.
-    """
-    import json
-    return json.dumps(f"{key}={value}".replace("$", "$$"))
-
-
-def write_compose(skip_password = True):
-    psw_set = get_password() if not skip_password else None
-    with open(g.composefile,"wt") as compose:
-
-        if is_linux(): #Check if not is a wsl also
-            compose.write(dict_to_yaml({
-                "services": {
-                    "firewall": {
-                        "restart": "unless-stopped",
-                        "container_name": "firegex",
-                        "build" if g.build else "image": "." if g.build else f"ghcr.io/pwnzer0tt1/firegex:{args.version}",
-                        "network_mode": "host",
-                        "environment": [
-                            f"PORT={args.port}",
-                            f"HOST={args.host}",
-                            f"NTHREADS={args.threads}",
-                            *([f"PSW_HASH_SET={hash_psw(psw_set)}"] if psw_set else []),
-                            *(["SOCKET_DIR=/run/firegex"] if args.socket_dir else []),
-                            *([f"FIREGEX_VERSION={get_git_version()}"] if get_git_version() else []),
-                            *([f"ALLOWED_IPS={args.allowed_ips}"] if getattr(args, 'allowed_ips', None) else []),
-                            *([f"PROXY_IP_HEADER={args.proxy_ip_header}"] if getattr(args, 'proxy_ip_header', None) else []),
-                            *(["UNSAFE_DISABLE_AUTH=1"] if getattr(args, 'unsafe_disable_auth', False) else []),
-                            # Whatever the operator asked to be here and run.py has no
-                            # opinion about. Last, so it reads as the addition it is.
-                            *(compose_env(k, v) for k, v in sorted(getattr(args, 'env_vars', {}).items())),
-                        ],
-                        "volumes": [
-                            "firegex_data:/execute/db",
-                            {
-                                "type": "bind",
-                                "source": "/proc/sys/net/ipv4/conf/all/route_localnet",
-                                "target": "/sys_host/net.ipv4.conf.all.route_localnet"
-                            },
-                            {
-                                "type": "bind",
-                                "source": "/proc/sys/net/ipv4/ip_forward",
-                                "target": "/sys_host/net.ipv4.ip_forward"
-                            },
-                            {
-                                "type": "bind",
-                                "source": "/proc/sys/net/ipv4/conf/all/forwarding",
-                                "target": "/sys_host/net.ipv4.conf.all.forwarding"
-                            },
-                            {
-                                "type": "bind",
-                                "source": "/proc/sys/net/ipv6/conf/all/forwarding",
-                                "target": "/sys_host/net.ipv6.conf.all.forwarding"
-                            },
-                            *([{
-                                "type": "bind",
-                                "source": args.socket_dir,
-                                "target": "/run/firegex"
-                            }] if args.socket_dir else [])
-                        ],
-                        "cap_add": [
-                            "NET_ADMIN",
-                            # What the proxy engine opens its capture socket with, to
-                            # write a TLS service's decrypted traffic to `firegex0`.
-                            # Named rather than relied on: it is in Docker's default set
-                            # today, and a default is not a promise.
-                            "NET_RAW",
-                            "SYS_NICE"
-                        ]
-                    }
-                },
-                "volumes": {
-                    "firegex_data": ""
-                }
-            }))
-        else:
-            compose.write(dict_to_yaml({
-                "services": {
-                    "firewall": {
-                        "restart": "unless-stopped",
-                        "container_name": "firegex",
-                        "build" if g.build else "image": "." if g.build else f"ghcr.io/pwnzer0tt1/firegex:{args.version}",
-                        "ports": [
-                            f"{'' if args.host == 'any' else args.host+':'}{args.port}:{args.port}"
-                        ],
-                        "environment": [
-                            f"PORT={args.port}",
-                            f"NTHREADS={args.threads}",
-                            *([f"PSW_HASH_SET={hash_psw(psw_set)}"] if psw_set else []),
-                            *([f"FIREGEX_VERSION={get_git_version()}"] if get_git_version() else []),
-                            *([f"ALLOWED_IPS={args.allowed_ips}"] if getattr(args, 'allowed_ips', None) else []),
-                            *([f"PROXY_IP_HEADER={args.proxy_ip_header}"] if getattr(args, 'proxy_ip_header', None) else []),
-                            *(["UNSAFE_DISABLE_AUTH=1"] if getattr(args, 'unsafe_disable_auth', False) else []),
-                            *(compose_env(k, v) for k, v in sorted(getattr(args, 'env_vars', {}).items())),
-                        ],
-                        "volumes": [
-                            "firegex_data:/execute/db"
-                        ],
-                        "cap_add": [
-                            "NET_ADMIN"
-                        ]
-                    }
-                },
-                "volumes": {
-                    "firegex_data": ""
-                }
-            }))
-      
-def get_password():
-    if volume_exists() or args.psw_on_web or (g.standalone_mode and os.path.isfile(os.path.join(g.rootfs_path, "execute/db/firegex.db"))):
-        return None
-    if args.startup_psw:
-        return args.startup_psw
-    # Authentication is delegated to the reverse proxy in this mode, so don't block
-    # startup on an interactive prompt for a password nothing will check. An explicit
-    # --startup-psw is still honored above: without a password in the database, turning
-    # authentication back on would leave the instance in the "set the initial password"
-    # state, where anyone able to reach it can claim it.
-    if getattr(args, 'unsafe_disable_auth', False):
-        return None
-    psw_set = None
-    while True:
-        while True:
-            puts("Insert a password for firegex: ", end="" , color=colors.yellow, is_bold=True, flush=True)
-            psw_set = getpass.getpass("")
-            if (len(psw_set) < 8):
-                puts("The password has to be at least 8 char long", color=colors.red, is_bold=True, flush=True)
-            else:
-                break
-        puts("Confirm the password: ", end="" , color=colors.yellow, is_bold=True, flush=True)
-        check = getpass.getpass("")
-        if check != psw_set:
-            puts("Passwords don't match!" , color=colors.red, is_bold=True, flush=True)
-        else:
-            break
-    return psw_set
-
-
-def volume_exists():
-    sudo = "sudo " if g.docker_sudo else ""
-    return "firegex_firegex_data" in cmd_check(f'{sudo}docker volume ls --filter "name=^firegex_firegex_data$"', get_output=True)
+def instance_env(password: str | None) -> dict:
+    """The environment firegex is started with, in a container or in a chroot."""
+    env = {
+        "PORT": args.port,
+        "NTHREADS": args.threads if args.threads > 0 else multiprocessing.cpu_count(),
+    }
+    # Elsewhere the container is behind docker's own port forwarding, which is where the
+    # host is applied, and there is no directory of the host to share a socket through.
+    if is_linux():
+        env["HOST"] = args.host
+        if args.socket_dir:
+            env["SOCKET_DIR"] = "/run/firegex"
+    if password:
+        env["PSW_HASH_SET"] = hash_psw(password)
+    if version := get_git_version():
+        env["FIREGEX_VERSION"] = version
+    if args.allowed_ips:
+        env["ALLOWED_IPS"] = args.allowed_ips
+    if args.proxy_ip_header:
+        env["PROXY_IP_HEADER"] = args.proxy_ip_header
+    if args.unsafe_disable_auth:
+        env["UNSAFE_DISABLE_AUTH"] = "1"
+    # Whatever the operator asked to be here and run.py has no opinion about.
+    return {**env, **args.env}
 
 def firegex_db_exists():
     """Whether a database (and therefore a possibly already set password) is around."""
     if g.standalone_mode:
-        return os.path.isfile(os.path.join(g.rootfs_path, "execute/db/firegex.db"))
-    return volume_exists()
+        return os.path.isfile(g.rootfs_path + DB_IN_INSTANCE)
+    return VOLUME in docker_output("volume", "ls", "-q")
 
-def delete_volume():
-    sudo = "sudo " if g.docker_sudo else ""
-    return cmd_check(f"{sudo}docker volume rm firegex_firegex_data")
+def ask_password(what: str) -> str:
+    """Prompted for, masked, so that it never lands in shell history or in ps."""
+    while True:
+        puts(f"Insert {what} for firegex: ", end="", color=colors.yellow, is_bold=True, flush=True)
+        password = getpass.getpass("")
+        if len(password) < 8:
+            puts("The password has to be at least 8 char long", color=colors.red, is_bold=True, flush=True)
+            continue
+        puts("Confirm the password: ", end="", color=colors.yellow, is_bold=True, flush=True)
+        if getpass.getpass("") == password:
+            return password
+        puts("Passwords don't match!", color=colors.red, is_bold=True, flush=True)
+
+def get_password():
+    """The password to start with, or None for an instance that has, or will be given, its own."""
+    if args.psw_on_web or firegex_db_exists():
+        return None
+    # Authentication is delegated to the reverse proxy in this mode, so don't block
+    # startup on an interactive prompt for a password nothing will check. An explicit
+    # --startup-psw is still honored: without a password in the database, turning
+    # authentication back on would leave the instance in the "set the initial password"
+    # state, where anyone able to reach it can claim it.
+    if args.startup_psw or args.unsafe_disable_auth:
+        return args.startup_psw
+    return ask_password("a password")
 
 def warn_if_auth_disabled():
-    if not getattr(args, 'unsafe_disable_auth', False):
+    if not args.unsafe_disable_auth:
         return
     sep()
     puts("--- AUTHENTICATION DISABLED ---", color=colors.yellow, is_bold=True)
@@ -583,10 +366,73 @@ def warn_if_auth_disabled():
         puts("Set one now with '-P <password>', or later with 'python3 run.py config --password'.", color=colors.yellow)
     sep()
 
-def nfqueue_exists():
-    import socket
-    import time
+# --- docker --------------------------------------------------------------------
 
+def docker(*cmd: str) -> list[str]:
+    return [*(["sudo"] if g.docker_sudo else []), "docker", *cmd]
+
+def docker_output(*cmd: str) -> list[str]:
+    """What a docker command answered, a line each: nothing when it failed."""
+    try:
+        return subprocess.run(docker(*cmd), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                              text=True).stdout.splitlines()
+    except OSError:
+        return []
+
+def docker_running():
+    return "firegex" in docker_output("ps", "--format", "{{.Names}}")
+
+def compose(*cmd: str) -> int:
+    program = docker("compose") if succeeds(*docker("compose", "version")) \
+        else [*docker()[:-1], "docker-compose"]
+    puts(f"Running 'docker compose {shlex.join(cmd)}'\n", color=colors.green)
+    return subprocess.run([*program, "-p", "firegex", "-f", g.composefile, *cmd]).returncode
+
+def write_compose(password: str | None = None):
+    """The compose file for the configuration as it is now.
+
+    Written as JSON, which is what YAML is a superset of: every value reads back as it was
+    written, whatever an operator put in one. The $ of an environment value is doubled,
+    because compose interpolates variables in its own file — a value naming $HOME would
+    have arrived as a path.
+    """
+    service = {
+        "restart": "unless-stopped",
+        "container_name": "firegex",
+        **({"build": "."} if g.build else {"image": f"{IMAGE}:{args.version}"}),
+        "environment": [f"{key}={value}".replace("$", "$$")
+                        for key, value in instance_env(password).items()],
+        "volumes": ["firegex_data:/execute/db"],
+        "cap_add": ["NET_ADMIN"],
+    }
+    if is_linux(): #Check if not is a wsl also
+        service["network_mode"] = "host"
+        binds = {**HOST_SYSCTLS, **({args.socket_dir: "/run/firegex"} if args.socket_dir else {})}
+        service["volumes"] += [{"type": "bind", "source": source, "target": target}
+                               for source, target in binds.items()]
+        # NET_RAW is what the proxy engine opens its capture socket with, to write a TLS
+        # service's decrypted traffic to firegex0. Named rather than relied on: it is in
+        # Docker's default set today, and a default is not a promise.
+        service["cap_add"] += ["NET_RAW", "SYS_NICE"]
+    else:
+        address = f"[{args.host}]" if ":" in args.host else args.host
+        service["ports"] = [f"{'' if args.host == 'any' else address + ':'}{args.port}:{args.port}"]
+    with open(g.composefile, "wt") as f:
+        json.dump({"services": {"firewall": service}, "volumes": {"firegex_data": None}}, f, indent=2)
+
+def keep_running_image():
+    """Go on with the image the container was started from.
+
+    The options that chose it belong to start, and a restart had none of them: an instance
+    started with --version came back on the latest one, and a prebuilt one in a clone was
+    built from source.
+    """
+    for running in docker_output("inspect", "-f", "{{.Config.Image}}", "firegex"):
+        name, _, tag = running.rpartition(":")
+        if name == IMAGE:
+            g.build, args.version = False, tag
+
+def nfqueue_exists():
     NETLINK_NETFILTER = 12
     SOL_NETLINK = 270
     NETLINK_EXT_ACK = 11
@@ -612,504 +458,308 @@ def nfqueue_exists():
                 else:
                     puts("Error while trying to check if the nfqueue module is loaded, this check will be skipped!", color=colors.yellow)
                     return True
-    except (PermissionError, BlockingIOError, TimeoutError, OSError):
-        return False
-    except Exception:
-        return False
+    except OSError:
+        pass
     return False
 
-
-def write_pid_file(pid):
-    """Write PID to file"""
-    try:
-        with open(g.pid_file, 'w') as f:
-            f.write(str(pid))
-        return True
-    except Exception as e:
-        puts(f"Failed to write PID file: {e}", color=colors.red)
-        return False
-
-def read_pid_file():
-    """Read PID from file"""
-    try:
-        if os.path.exists(g.pid_file):
-            with open(g.pid_file, 'r') as f:
-                return int(f.read().strip())
-        return None
-    except Exception:
-        return None
-
-def remove_pid_file():
-    """Remove PID file"""
-    try:
-        if os.path.exists(g.pid_file):
-            os.remove(g.pid_file)
-    except Exception:
-        pass
-
-def is_process_running(pid):
-    """Check if process with given PID is running"""
-    if pid is None:
-        return False
-    try:
-        # Send signal 0 to check if process exists
-        os.kill(pid, 0)
-        return True
-    except (OSError, ProcessLookupError):
-        return False
-
-def is_standalone_running():
-    """Check if standalone Firegex is already running"""
-    pid = read_pid_file()
-    if pid and is_process_running(pid):
-        return True
+def warn_if_host_is_unfit():
+    if is_linux() and nfqueue_exists():
+        return
+    sep()
+    puts("--- WARNING ---", color=colors.yellow)
+    if is_linux():
+        puts("The nfqueue kernel module seems not loaded, some features of firegex may not work.", color=colors.red)
     else:
-        # Clean up stale PID file
-        remove_pid_file()
-        return False
+        puts("You are not in a linux machine, the firewall will not work in this machine.", color=colors.red)
+    sep()
 
-def stop_standalone_process():
-    """Stop the standalone Firegex process"""
-    pid = read_pid_file()
-    if pid and is_process_running(pid):
-        try:
-            puts(f"Stopping Firegex process (PID: {pid})...", color=colors.yellow)
-            os.kill(pid, 15)  # SIGTERM
-            
-            # Wait a bit for graceful shutdown
-            import time
-            for _ in range(10):
-                if not is_process_running(pid):
-                    break
-                time.sleep(0.5)
-            
-            # Force kill if still running
-            if is_process_running(pid):
-                puts("Process didn't stop gracefully, forcing termination...", color=colors.yellow)
-                os.kill(pid, 9)  # SIGKILL
-                time.sleep(1)
-            
-            if not is_process_running(pid):
-                puts("Firegex process stopped", color=colors.green)
-                return True
-            else:
-                puts("Failed to stop Firegex process", color=colors.red)
-                return False
-                
-        except Exception as e:
-            puts(f"Error stopping process: {e}", color=colors.red)
-            return False
-    else:
-        puts("No running Firegex process found", color=colors.yellow)
-        return True
-
-def is_docker_rootless():
-    """Check if Docker is running in rootless mode"""
+def docker_start() -> int:
+    if docker_running():
+        puts("Firegex is already running! use --help to see options useful to manage firegex execution", color=colors.yellow)
+        return 0
+    warn_if_host_is_unfit()
+    puts("Firegex", color=colors.yellow, end="")
+    puts(" will start at ", end="")
+    puts(get_web_interface_url(), color=colors.cyan)
+    warn_if_auth_disabled()
+    if g.build and args.version != "latest":
+        puts("The image is built from the Dockerfile, so --version is ignored: add --prebuilt to use it", color=colors.yellow)
+    write_compose(get_password())
     try:
-        sudo = "sudo " if g.docker_sudo else ""
-        output = cmd_check(f'{sudo}docker info -f "{{{{println .SecurityOptions}}}}"', get_output=True)
-        return "rootless" in output.lower()
-    except Exception:
-        return False
+        if not g.build:
+            puts(f"Downloading docker image from github packages 'docker pull {IMAGE}:{args.version}'", color=colors.green)
+            subprocess.run(docker("pull", f"{IMAGE}:{args.version}"))
+        return compose("up", "-d", "--build")
+    finally:
+        # Without the password, which only the first boot has a use for.
+        write_compose()
+
+def docker_restart() -> int:
+    if not docker_running():
+        fail("Firegex is not running!")
+    warn_if_host_is_unfit()
+    warn_if_auth_disabled()
+    keep_running_image()
+    write_compose()
+    # A plain restart preserves the old container environment, so changes to
+    # access-control options would not take effect.
+    return compose("up", "-d", "--force-recreate")
+
+def docker_stop() -> int:
+    if not docker_running():
+        puts("Firegex is not running!", color=colors.red, is_bold=True)
+        return 0
+    write_compose()
+    return compose("down")
+
+def docker_status() -> int:
+    if docker_running():
+        puts("Firegex is running in Docker mode", color=colors.green)
+        puts(f"Web interface: {get_web_interface_url()}", color=colors.cyan)
+    else:
+        puts("Firegex is not running", color=colors.red)
+    return 0
+
+def docker_compose() -> int:
+    keep_running_image()
+    write_compose()
+    return compose(*args.compose_args)
+
+def docker_clear():
+    if docker_running():
+        fail("Firegex is running: use 'run.py stop --clear'")
+    if not firegex_db_exists():
+        puts("Firegex volume not found!", color=colors.red)
+    elif not succeeds(*docker("volume", "rm", VOLUME)):
+        fail(f"Failed to delete the docker volume {VOLUME}: is a container still using it?")
+
+# --- standalone ----------------------------------------------------------------
 
 def should_use_standalone():
-    """Determine if standalone mode should be used"""
-    # Check if standalone mode is forced
-    if args.standalone:
+    """Asked for, already running that way, or with no Docker able to run it."""
+    if args.standalone or standalone_pid():
         return True
-    
-    if is_standalone_running():
+    if not succeeds("docker", "--version"):
         return True
-    
-    # Check if Docker exists
-    if not cmd_check("docker --version"):
-        return True
-    
-    # Check if Docker Compose exists
-    if not cmd_check("docker-compose --version") and not cmd_check("docker compose --version"):
-        return True
-    
-    # Check if Docker is accessible
-    if not cmd_check("docker ps"):
-        if cmd_check("sudo docker ps"):
-            g.docker_sudo = True
-        else:
+    if not succeeds("docker", "ps"):
+        if not succeeds("sudo", "docker", "ps"):
             return True
-    
-    # Check if Docker is in rootless mode
-    if is_docker_rootless():
+        g.docker_sudo = True
+    if not succeeds(*docker("compose", "version")) and not succeeds("docker-compose", "--version"):
         return True
-    
-    return False
+    return any("rootless" in line for line in docker_output("info", "-f", "{{.SecurityOptions}}"))
 
-def is_root():
-    """Check if running as root"""
-    return os.geteuid() == 0
+def privileged(commands: list[list[str]], description: str) -> bool:
+    """Run these as root, in one go and up to the first that fails."""
+    script = "\n".join(shlex.join(command) for command in commands)
+    result = subprocess.run([*sudo(), "sh", "-ec", script], capture_output=True, text=True)
+    if result.returncode != 0:
+        puts(f"Failed to {description}: {result.stderr.strip()}", color=colors.red)
+    return result.returncode == 0
 
-def get_sudo_prefix():
-    """Get sudo prefix if needed, empty string if already root"""
-    return "" if is_root() else "sudo "
+def standalone_pid() -> int | None:
+    """The process of the standalone firegex, if one is running.
 
-def run_privileged_commands(commands, description="operations"):
-    """Run a batch of privileged commands efficiently"""
-    if not commands:
-        return True
-    
-    if is_root():
-        # If already root, run commands directly
-        for cmd in commands:
-            result = subprocess.run(cmd, shell=True, capture_output=True, text=True)
-            if result.returncode != 0:
-                puts(f"Command failed: {cmd}", color=colors.red)
-                puts(f"Error: {result.stderr}", color=colors.red)
-                return False
-        return True
-    else:
-        # If not root, create a script and run it with sudo once
-        import tempfile
-        with tempfile.NamedTemporaryFile(mode='w', suffix='.sh', delete=False) as script_file:
-            script_file.write("#!/bin/sh\nset -e\n")
-            for cmd in commands:
-                script_file.write(f"{cmd}\n")
-            script_path = script_file.name
-        
-        try:
-            os.chmod(script_path, 0o755)
-            result = subprocess.run(f"sudo sh {script_path}", shell=True, capture_output=True, text=True)
-            if result.returncode != 0:
-                puts(f"Failed to execute {description}", color=colors.red)
-                puts(f"Error: {result.stderr}", color=colors.red)
-                return False
-            return True
-        finally:
-            os.unlink(script_path)
-
-def safe_run_command(cmd, check_result=True, use_sudo=False):
-    """Run a command safely with proper error handling"""
-    if use_sudo:
-        cmd = f"{get_sudo_prefix()}{cmd}"
-    
+    Recognised by its command line and not by its number alone: after a reboot the file
+    names whatever has been given that number since, and stopping it would be killing a
+    stranger. Read from /proc rather than asked with a signal, which somebody who started
+    firegex through sudo is not allowed to send — so theirs was never seen running.
+    """
     try:
-        result = subprocess.run(cmd, shell=True, capture_output=True, text=True)
-        if check_result and result.returncode != 0:
-            puts(f"Command failed: {cmd}", color=colors.red)
-            puts(f"Error: {result.stderr}", color=colors.red)
-            return False
-        return result.returncode == 0
-    except Exception as e:
-        puts(f"Error running command: {cmd}", color=colors.red)
-        puts(f"Exception: {e}", color=colors.red)
-        return False
-
-def cleanup_standalone_mounts():
-    """Cleanup any existing mounts for standalone mode"""
-    mount_points = [
-        f"{g.rootfs_path}/dev",
-        f"{g.rootfs_path}/proc",
-        f"{g.rootfs_path}/sys_host/net.ipv4.conf.all.route_localnet",
-        f"{g.rootfs_path}/sys_host/net.ipv4.ip_forward", 
-        f"{g.rootfs_path}/sys_host/net.ipv4.conf.all.forwarding",
-        f"{g.rootfs_path}/sys_host/net.ipv6.conf.all.forwarding"
-    ]
-    
-    # Add socket directory mount point if configured
-    if args.socket_dir:
-        mount_points.append(f"{g.rootfs_path}/run/firegex")
-    
-    # Create umount commands (with || true to ignore errors)
-    umount_commands = [f"umount -l {mount_point} || true" for mount_point in mount_points]
-    
-    # Run all umount commands in one batch
-    run_privileged_commands(umount_commands, "cleanup mounts")
-
-def get_latest_release_tag():
-    """Get the latest release tag from GitHub API"""
-    import urllib.request
-    import json
-    
-    try:
-        url = "https://api.github.com/repos/Pwnzer0tt1/firegex/releases/latest"
-        with urllib.request.urlopen(url) as response:
-            data = json.loads(response.read().decode())
-            return data.get('tag_name')
-    except Exception as e:
-        puts(f"Failed to get latest release tag: {e}", color=colors.red)
+        with open(g.pid_file) as f:
+            pid = int(f.read())
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            return pid if b"/execute/app.py" in f.read() else None
+    except (OSError, ValueError):
         return None
+
+def rootfs_mounts() -> list[str]:
+    """Everything mounted inside the rootfs, innermost first."""
+    root = os.path.realpath(g.rootfs_path) + "/"
+    with open("/proc/self/mounts") as f:
+        points = [re.sub(r"\\([0-7]{3})", lambda code: chr(int(code[1], 8)), line.split(" ")[1])
+                  for line in f]
+    return [point for point in reversed(points) if point.startswith(root)]
+
+def unmount_rootfs():
+    """Take the host's directories out of the rootfs, whichever they are.
+
+    Read from the kernel rather than from a list of what this run would have mounted: a
+    socket directory mounted under an older configuration was not on that list, stayed, and
+    was still there when the rootfs was removed.
+    """
+    mounts = rootfs_mounts()
+    if mounts and not privileged([["umount", "-l", point] for point in mounts], "clean up the mounts"):
+        fail("Something of the host's is still mounted inside the rootfs, so it is left alone")
+
+def remove_rootfs():
+    unmount_rootfs()
+    # Whatever happens above, never across a mount: /dev is one of them.
+    if not privileged([["rm", "-rf", "--one-file-system", g.rootfs_path]], "remove the rootfs"):
+        sys.exit(1)
 
 def get_architecture():
-    """Get current architecture (amd64 or arm64)"""
-    import platform
     arch = platform.machine().lower()
-    if arch in ['x86_64', 'amd64']:
+    if arch in ('x86_64', 'amd64'):
         return 'amd64'
-    elif arch in ['aarch64', 'arm64']:
+    if arch in ('aarch64', 'arm64'):
         return 'arm64'
-    else:
-        puts(f"Unsupported architecture: {arch}", color=colors.red)
-        return None
+    fail(f"Unsupported architecture: {arch}")
 
-def download_file(url, filename):
-    """Download a file using urllib with progress bar"""
-    import urllib.request
-    import sys
-    
-    def progress_hook(block_num, block_size, total_size):
-        if total_size > 0:
-            percent = min(100, (block_num * block_size * 100) // total_size)
-            sys.stdout.write(f"\rDownloading... {percent}%")
-            sys.stdout.flush()
-        else:
-            sys.stdout.write(f"\rDownloading... {block_num * block_size} bytes")
-            sys.stdout.flush()
-    
+def download_rootfs(archive: str):
+    """Download the archive of the asked version, or of the latest one, showing how far it is."""
+    tag = args.version
+    if tag == "latest":
+        url = "https://api.github.com/repos/Pwnzer0tt1/firegex/releases/latest"
+        with urllib.request.urlopen(url, timeout=30) as response:
+            tag = json.load(response)["tag_name"]
+
+    def progress(blocks, block_size, total):
+        done = f"{min(100, blocks * block_size * 100 // total)}%" if total > 0 else f"{blocks * block_size} bytes"
+        print(f"\rDownloading... {done}", end="", flush=True)
+
+    name = f"firegex-rootfs-{get_architecture()}.tar.gz"
+    puts(f"Downloading {name} {tag} from GitHub releases...", color=colors.green)
     try:
-        puts(f"Downloading {filename}...", color=colors.green)
-        urllib.request.urlretrieve(url, filename, reporthook=progress_hook)
-        print()  # New line after progress
-        return True
-    except Exception as e:
-        print()  # New line after progress
-        puts(f"Failed to download {filename}: {e}", color=colors.red)
-        return False
+        urllib.request.urlretrieve(f"{RELEASES}/download/{tag}/{name}", archive, reporthook=progress)
+    finally:
+        print()
 
-def setup_standalone_rootfs():
-    """Set up the standalone rootfs"""
-    puts("Setting up standalone mode...", color=colors.green)
-    
-    # Remove and recreate rootfs directory
-    if os.path.exists(g.rootfs_path):
-        puts("Rootfs already exists, skipping download...", color=colors.yellow)
-        # Clean up any existing mounts
-        cleanup_standalone_mounts()
-        return True
-    
-    puts("Creating rootfs directory...", color=colors.green)
-    try:
-        os.makedirs(g.rootfs_path, exist_ok=True)
-    except Exception as e:
-        puts(f"Failed to create rootfs directory: {e}", color=colors.red)
-        return False
-    
-    # Get latest release tag
-    release_tag = get_latest_release_tag()
-    if not release_tag:
-        puts("Failed to get latest release tag", color=colors.red)
-        return False
-    
-    # Get current architecture
-    arch = get_architecture()
-    if not arch:
-        return False
-    
-    # Download rootfs from GitHub releases
-    puts(f"Downloading rootfs for {arch} architecture from GitHub releases...", color=colors.green)
-    
-    # Construct download URL
-    rootfs_filename = f"firegex-rootfs-{arch}.tar.gz"
-    download_url = f"https://github.com/Pwnzer0tt1/firegex/releases/download/{release_tag}/{rootfs_filename}"
-    tar_path = os.path.join(g.rootfs_path, rootfs_filename)
-    
-    # Download the rootfs archive
-    if not download_file(download_url, tar_path):
-        return False
-    
-    try:
-        # Extract tar.gz file
-        puts("Extracting rootfs...", color=colors.green)
-        with tarfile.open(tar_path, 'r:gz') as tar:
-            # Extract all files with tar filter (allows safe symbolic links)
-            tar.extractall(path=g.rootfs_path, filter='tar')
-        
-        # Remove tar.gz file
-        os.remove(tar_path)
-        
-        # Create necessary directories
-        os.makedirs(os.path.join(g.rootfs_path, "dev"), exist_ok=True)
-        os.makedirs(os.path.join(g.rootfs_path, "proc"), exist_ok=True)
-        os.makedirs(os.path.join(g.rootfs_path, "sys_host"), exist_ok=True)
-        
-        puts("Rootfs setup completed", color=colors.green)
-        return True
-        
-    except Exception as e:
-        puts(f"Failed to extract rootfs: {e}", color=colors.red)
-        # Clean up partial extraction
-        if os.path.exists(tar_path):
-            os.remove(tar_path)
-        return False
+def setup_rootfs():
+    """Have a whole rootfs in place, with nothing mounted in it.
 
-def setup_standalone_mounts():
-    """Set up bind mounts for standalone mode"""
-    puts("Setting up bind mounts...", color=colors.green)
-    
-    # Create mount point files
-    mount_files = [
-        "net.ipv4.conf.all.route_localnet",
-        "net.ipv4.ip_forward", 
-        "net.ipv4.conf.all.forwarding",
-        "net.ipv6.conf.all.forwarding"
-    ]
-    
-    sys_host_dir = os.path.join(g.rootfs_path, "sys_host")
-    
-    # Prepare all privileged commands
-    privileged_commands = []
-    
-    # Touch commands for mount point files
-    for mount_file in mount_files:
-        file_path = os.path.join(sys_host_dir, mount_file)
-        privileged_commands.append(f"touch {file_path}")
-    
-    # Mount commands
-    privileged_commands.extend([
-        f"mount --bind /dev {g.rootfs_path}/dev",
-        f"mount --bind /proc {g.rootfs_path}/proc",
-        f"mount --bind /proc/sys/net/ipv4/conf/all/route_localnet {g.rootfs_path}/sys_host/net.ipv4.conf.all.route_localnet",
-        f"mount --bind /proc/sys/net/ipv4/ip_forward {g.rootfs_path}/sys_host/net.ipv4.ip_forward",
-        f"mount --bind /proc/sys/net/ipv4/conf/all/forwarding {g.rootfs_path}/sys_host/net.ipv4.conf.all.forwarding", 
-        f"mount --bind /proc/sys/net/ipv6/conf/all/forwarding {g.rootfs_path}/sys_host/net.ipv6.conf.all.forwarding"
-    ])
-    
-    # Add socket directory bind mount if configured
-    if args.socket_dir:
-        # Create socket directory on host if it doesn't exist
-        # Create mount point in rootfs and bind mount the socket directory
-        privileged_commands.extend([
-            f"mkdir -p {args.socket_dir}",
-            f"chmod 755 {args.socket_dir}",
-            f"mkdir -p {g.rootfs_path}/run/firegex",
-            f"chmod 755 {g.rootfs_path}/run/firegex",
-            f"mount --bind {args.socket_dir} {g.rootfs_path}/run/firegex"
-        ])
-
-    # Run all privileged commands in one batch
-    if not run_privileged_commands(privileged_commands, "setup bind mounts"):
-        puts("Failed to set up bind mounts", color=colors.red)
-        return False
-    
-    return True
-
-def run_standalone():
-    """Run Firegex in standalone mode as a daemon"""
-    puts("Starting Firegex in standalone mode...", color=colors.green)
-    
-    # Check if already running
-    if is_standalone_running():
-        puts("Firegex is already running in standalone mode!", color=colors.yellow)
-        pid = read_pid_file()
-        puts(f"Process PID: {pid}", color=colors.cyan)
+    Downloaded and extracted beside it and moved there once complete. It used to be built
+    in place, and a download that failed left a directory every later start took for ready.
+    """
+    if os.path.isfile(os.path.join(g.rootfs_path, "execute/app.py")):
+        if args.version != "latest":
+            puts("The rootfs is already there, so --version is ignored: 'stop --clear' removes it, with its data", color=colors.yellow)
+        unmount_rootfs()
         return
-    
+    if os.path.exists(g.rootfs_path):
+        remove_rootfs()
+    with tempfile.TemporaryDirectory(dir=".", prefix=".firegexfs-", ignore_cleanup_errors=True) as work:
+        archive, extracted = os.path.join(work, "rootfs.tar.gz"), os.path.join(work, "rootfs")
+        try:
+            download_rootfs(archive)
+            puts("Extracting rootfs...", color=colors.green)
+            with tarfile.open(archive, 'r:gz') as tar:
+                # Extract all files with tar filter (allows safe symbolic links)
+                tar.extractall(path=extracted, filter='tar')
+            for name in ("dev", "proc", "sys_host"):
+                os.makedirs(os.path.join(extracted, name), exist_ok=True)
+            os.rename(extracted, g.rootfs_path)
+        except (OSError, tarfile.TarError, KeyError, ValueError) as e:
+            fail(f"Failed to set up the rootfs: {e}")
+
+def mount_rootfs():
+    """Give the rootfs what firegex needs of the host."""
+    commands = []
+    for source, target in {"/dev": "/dev", "/proc": "/proc", **HOST_SYSCTLS}.items():
+        inside = g.rootfs_path + target
+        if source in HOST_SYSCTLS:
+            commands.append(["touch", inside])
+        commands.append(["mount", "--bind", source, inside])
+    if args.socket_dir:
+        inside = f"{g.rootfs_path}/run/firegex"
+        for directory in (args.socket_dir, inside):
+            commands += [["mkdir", "-p", directory], ["chmod", "755", directory]]
+        commands.append(["mount", "--bind", args.socket_dir, inside])
+    if not privileged(commands, "set up the bind mounts"):
+        unmount_rootfs()
+        sys.exit(1)
+
+def standalone_start() -> int:
+    if pid := standalone_pid():
+        puts(f"Firegex is already running in standalone mode! (PID: {pid})", color=colors.yellow)
+        puts(f"Web interface available at: {get_web_interface_url()}", color=colors.cyan)
+        return 0
     warn_if_auth_disabled()
-    
-    # Set up environment variables
-    env_vars = [
-        f"PORT={args.port}",
-        f"HOST={args.host}",
-        f"NTHREADS={args.threads}",
-    ]
-    
-    if getattr(args, 'allowed_ips', None):
-        env_vars.append(f"ALLOWED_IPS={args.allowed_ips}")
-    if getattr(args, 'proxy_ip_header', None):
-        env_vars.append(f"PROXY_IP_HEADER={args.proxy_ip_header}")
-    if getattr(args, 'unsafe_disable_auth', False):
-        env_vars.append("UNSAFE_DISABLE_AUTH=1")
-    
-    # Add password if set
-    psw_set = get_password()
-    if psw_set:
-        env_vars.append(f"PSW_HASH_SET={hash_psw(psw_set)}")
-    
     # Every standalone start is a boot whose environment was just written from the
     # configuration, which is what the backend needs to know to let it decide
-    # authentication over what `run.py config` last stored (see `seed_auth_mode`).
-    env_vars.append("FIREGEX_FRESH_BOOT=1")
+    # authentication over what "run.py config" last stored (see seed_auth_mode).
+    env = {**instance_env(get_password()), "FIREGEX_FRESH_BOOT": "1"}
+    setup_rootfs()
+    mount_rootfs()
 
-    # Add socket dir if set (use path inside chroot)
-    if args.socket_dir:
-        env_vars.append("SOCKET_DIR=/run/firegex")
-    
-    # The same extras the container gets, because standalone is the same firegex without
-    # docker and an operator should not have to find that out.
-    for key, value in sorted(getattr(args, 'env_vars', {}).items()):
-        env_vars.append(shlex.quote(f"{key}={value}"))
-    
-    # Prepare environment string for chroot
-    env_string = " ".join([f"{var}" for var in env_vars])
-    
-    # Run chroot command in background
-    chroot_cmd = f"{get_sudo_prefix()}env {env_string} chroot --userspec=root:root {g.rootfs_path} /bin/python3 /execute/app.py DOCKER"
-    
-    puts(f"Running: {chroot_cmd}", color=colors.cyan)
-    puts("Starting as daemon...", color=colors.green)
-    
-    try:
-        log_fd = os.open('/tmp/app.log', os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        out_file = os.fdopen(log_fd, 'w')
-        try:
-            process = subprocess.Popen(
-                chroot_cmd,
-                shell=True,
-                stdout=out_file,
-                stderr=out_file,
-                stdin=subprocess.DEVNULL,
-                preexec_fn=os.setsid  # Create new session
-            )
-        finally:
-            out_file.close()
-        
-        # Write PID to file
-        if write_pid_file(process.pid):
-            puts(f"Firegex started successfully (PID: {process.pid})", color=colors.green)
-            
-            if is_process_running(process.pid):
-                puts(f"Web interface should be available at: {get_web_interface_url()}", color=colors.cyan)
-            else:
-                puts("Firegex process failed to start", color=colors.red)
-                remove_pid_file()
-                cleanup_standalone_mounts()
-        else:
-            puts("Failed to save PID file", color=colors.red)
-            process.terminate()
-            cleanup_standalone_mounts()
-            
-    except Exception as e:
-        puts(f"Failed to start Firegex: {e}", color=colors.red)
-        cleanup_standalone_mounts()
+    puts("Starting Firegex in standalone mode...", color=colors.green)
+    daemon = shlex.join([
+        "setsid", "env", *(f"{key}={value}" for key, value in env.items()),
+        "chroot", "--userspec=root:root", g.rootfs_path, "/bin/python3", "/execute/app.py", "DOCKER",
+    ])
+    # Put in the background by the privileged shell and not by this script: the number it
+    # answers with is firegex's own rather than that of a sudo in front of it, and sudo is
+    # still on the terminal it may have to ask for a password on.
+    log = shlex.quote(g.log_file)
+    script = (f"trap '' HUP; umask 077; : > {log}; umask 022; "
+              f"{daemon} < /dev/null >> {log} 2>&1 & echo $!")
+    started = subprocess.run([*sudo(), "sh", "-c", script], stdout=subprocess.PIPE, text=True)
+    if started.returncode == 0:
+        with open(g.pid_file, "w") as f:
+            f.write(started.stdout.strip())
+        time.sleep(2)
+    if not (pid := standalone_pid()):
+        unmount_rootfs()
+        fail(f"Firegex failed to start: see {g.log_file}")
+    puts(f"Firegex started successfully (PID: {pid})", color=colors.green)
+    puts(f"Web interface should be available at: {get_web_interface_url()}", color=colors.cyan)
+    return 0
 
-def stop_standalone():
-    """Stop standalone mode by stopping the process and cleaning up mounts"""
-    puts("Stopping standalone mode...", color=colors.green)
-    
-    # Stop the process
-    if stop_standalone_process():
-        # Clean up mounts
-        cleanup_standalone_mounts()
-        # Remove PID file
-        remove_pid_file()
+def standalone_stop() -> int:
+    if pid := standalone_pid():
+        puts(f"Stopping Firegex process (PID: {pid})...", color=colors.yellow)
+        privileged([["kill", str(pid)]], "stop it")
+        deadline = time.monotonic() + 10
+        while standalone_pid() and time.monotonic() < deadline:
+            time.sleep(0.5)
+        if standalone_pid():
+            puts("Process didn't stop gracefully, forcing termination...", color=colors.yellow)
+            # With the engines it started, which would go on without it.
+            privileged([["sh", "-c", f"pkill -KILL -P {pid}; kill -KILL {pid}"]], "kill it")
+            time.sleep(1)
+        if standalone_pid():
+            fail("Failed to stop Firegex process")
         puts("Standalone mode stopped", color=colors.green)
     else:
-        # Clean up anyway
-        cleanup_standalone_mounts()
-        remove_pid_file()
-        puts("Cleanup completed", color=colors.yellow)
+        puts("Firegex is not running!", color=colors.yellow)
+    unmount_rootfs()
+    if os.path.exists(g.pid_file):
+        os.remove(g.pid_file)
+    return 0
 
-def clear_standalone():
-    """Clear standalone rootfs"""
-    puts("Clearing standalone rootfs...", color=colors.green)
-    cleanup_standalone_mounts()
-    if os.path.exists(g.rootfs_path):
-        # If permission denied, use privileged command
-        if run_privileged_commands([f"chmod ugo+rw -R {g.rootfs_path}", f"rm -rf {g.rootfs_path}"], "remove rootfs"):
-            puts("Standalone rootfs cleared", color=colors.green)
-        else:
-            puts("Failed to clear standalone rootfs", color=colors.red)
+def standalone_restart() -> int:
+    standalone_stop()
+    return standalone_start()
+
+def standalone_status() -> int:
+    puts("Standalone mode status:", color=colors.cyan, is_bold=True)
+    if pid := standalone_pid():
+        puts(f"Status: Running (PID: {pid})", color=colors.green)
+        puts(f"Web interface: {get_web_interface_url()}", color=colors.cyan)
     else:
+        puts("Status: Not running", color=colors.red)
+        if os.path.exists(g.rootfs_path):
+            puts(f"Rootfs: Available ({g.rootfs_path})", color=colors.white)
+        else:
+            puts("Rootfs: Not available", color=colors.yellow)
+    return 0
+
+def standalone_clear():
+    if standalone_pid():
+        fail("Firegex is running: use 'run.py stop --clear'")
+    if not os.path.exists(g.rootfs_path):
         puts("Standalone rootfs not found", color=colors.yellow)
+        return
+    remove_rootfs()
+    puts("Standalone rootfs cleared", color=colors.green)
+
+# --- the running instance's own settings ---------------------------------------
 
 #: Written into the running instance's own database. It reads them per request, so a
-#: change lands on the next one instead of on the next restart.
+#: change lands on the next one instead of on the next restart. UPDATE first and INSERT
+#: only if it changed nothing: the other order relies on catching an integrity error, which
+#: leaves the caller unable to tell a key that was already there from a database that was
+#: not writable.
 _KV_WRITE = (
     "import sqlite3, sys\n"
     "conn = sqlite3.connect(sys.argv[1])\n"
@@ -1120,7 +770,7 @@ _KV_WRITE = (
     "conn.close()\n"
 )
 
-#: The same, the other way round. `None` for a key that is not there.
+#: The same, the other way round. Empty for a key that is not there.
 _KV_READ = (
     "import sqlite3, sys\n"
     "conn = sqlite3.connect(sys.argv[1])\n"
@@ -1128,391 +778,183 @@ _KV_READ = (
     "print(row[0] if row else '')\n"
 )
 
-DB_IN_CONTAINER = "/execute/db/firegex.db"
 
-
-def _standalone_db():
-    path = os.path.join(g.rootfs_path, "execute/db/firegex.db")
-    return path if os.path.isfile(path) else None
-
-
-def put_runtime_settings(pairs: dict) -> bool:
-    """Write settings straight into the running instance's database.
+def in_instance(code: str, *argv: str) -> str | None:
+    """Run Python against the instance's database, from inside the instance.
 
     Two ways in, because there are two ways firegex runs; one function, because a setting
     that applies under Docker and quietly does nothing standalone is a setting nobody can
-    rely on. UPDATE first and INSERT only if it changed nothing: the other order relies on
-    catching an integrity error, which leaves the caller unable to tell a key that was
-    already there from a database that was not writable.
-
-    Returns False when there is nothing running or stored to write to.
+    rely on. Returns what it printed, or None when there is no instance to ask.
     """
-    flat = [item for pair in pairs.items() for item in pair]
-    standalone = _standalone_db()
-    if g.standalone_mode and standalone:
-        import sqlite3
-        conn = sqlite3.connect(standalone)
-        try:
-            for key, value in pairs.items():
-                if conn.execute("UPDATE keys_values SET value = ? WHERE key = ?", (value, key)).rowcount == 0:
-                    conn.execute("INSERT INTO keys_values (key, value) VALUES (?, ?)", (key, value))
-            conn.commit()
-        finally:
-            conn.close()
-        return True
-    if volume_exists():
-        try:
-            cmd = ["sudo", "docker"] if getattr(g, "docker_sudo", False) else ["docker"]
-            subprocess.run(
-                cmd + ["exec", "firegex", "python3", "-c", _KV_WRITE, DB_IN_CONTAINER, *flat],
-                check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            )
-            return True
-        except (subprocess.CalledProcessError, FileNotFoundError):
-            return False
-    return False
+    if g.standalone_mode:
+        if not firegex_db_exists():
+            return None
+        python = [*sudo(), "chroot", g.rootfs_path, "/bin/python3"]
+    else:
+        python = docker("exec", "firegex", "python3")
+    try:
+        # The hash of a password travels as a plain argv item rather than interpolated
+        # into source, so it never needs shell or Python-string escaping.
+        return subprocess.run([*python, "-c", code, DB_IN_INSTANCE, *argv], check=True,
+                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True).stdout.strip()
+    except (subprocess.CalledProcessError, OSError):
+        return None
+
+
+def put_runtime_settings(pairs: dict) -> bool:
+    """Write settings straight into the instance's database. False when there is none."""
+    return in_instance(_KV_WRITE, *(item for pair in pairs.items() for item in pair)) is not None
 
 
 def get_runtime_setting(key: str):
-    """What the running instance currently holds for `key`, or None if it cannot be asked."""
-    standalone = _standalone_db()
-    if g.standalone_mode and standalone:
-        import sqlite3
-        conn = sqlite3.connect(standalone)
-        try:
-            row = conn.execute("SELECT value FROM keys_values WHERE key = ?", (key,)).fetchone()
-            return row[0] if row else None
-        except Exception:
-            return None
-        finally:
-            conn.close()
-    if volume_exists():
-        try:
-            cmd = ["sudo", "docker"] if getattr(g, "docker_sudo", False) else ["docker"]
-            out = subprocess.run(
-                cmd + ["exec", "firegex", "python3", "-c", _KV_READ, DB_IN_CONTAINER, key],
-                check=True, capture_output=True, text=True,
-            ).stdout.strip()
-            return out or None
-        except (subprocess.CalledProcessError, FileNotFoundError):
-            return None
-    return None
+    """What the instance currently holds for a key, or None if it cannot be asked."""
+    return in_instance(_KV_READ, key) or None
 
 
-def handle_config_command(args):
-    """Handle config command"""
-    config = load_config()
-    config_changed = False
-    
-    if args.show:
-        puts("Current configuration:", color=colors.cyan, is_bold=True)
-        puts(f"Port: {config['port']}", color=colors.white)
-        puts(f"Host: {config['host']}", color=colors.white)
-        puts(f"Socket dir: {config['socket_dir']}", color=colors.white)
-        puts(f"Authentication disabled: {config.get('unsafe_disable_auth', False)}", color=colors.white)
-        # What the next start will do, and what the running one is actually doing: they
-        # part company the moment authentication is turned off from the interface, which
-        # lasts only as long as the process.
-        live = get_runtime_setting("auth_disabled")
-        if live is not None and (live == "1") != bool(config.get("unsafe_disable_auth", False)):
-            puts(f"  (the running instance has it {'disabled' if live == '1' else 'enabled'} "
-                 f"right now — that lasts until it restarts)", color=colors.yellow)
-        extra = config.get("env") or {}
-        puts(f"Extra environment: {', '.join(f'{k}={v}' for k, v in sorted(extra.items())) if extra else 'none'}",
-             color=colors.white)
-        puts(f"Config file: {g.configfile}", color=colors.white)
+def show_config():
+    puts("Current configuration:", color=colors.cyan, is_bold=True)
+    puts(f"Port: {args.port}")
+    puts(f"Host: {args.host}")
+    puts(f"Socket dir: {args.socket_dir}")
+    puts(f"Threads: {args.threads if args.threads > 0 else 'one per core'}")
+    puts(f"Allowed IPs: {args.allowed_ips or 'any'}")
+    puts(f"Proxy IP header: {args.proxy_ip_header}")
+    puts(f"Authentication disabled: {args.unsafe_disable_auth}")
+    # What the next start will do, and what the running one is actually doing: they
+    # part company the moment authentication is turned off from the interface, which
+    # lasts only as long as the process.
+    live = get_runtime_setting("auth_disabled")
+    if live is not None and (live == "1") != args.unsafe_disable_auth:
+        puts(f"  (the running instance has it {'disabled' if live == '1' else 'enabled'} "
+             f"right now — that lasts until it restarts)", color=colors.yellow)
+    puts(f"Extra environment: {', '.join(f'{k}={v}' for k, v in sorted(args.env.items())) or 'none'}")
+    puts(f"Config file: {g.configfile}")
+
+
+def configure_auth():
+    """Turn authentication off or back on, on the running instance and for the next start."""
+    if args.unsafe_disable_auth:
+        puts("Authentication disabled: every request reaching firegex becomes a full administrator", color=colors.red, is_bold=True)
+    else:
+        puts("Authentication enabled", color=colors.green)
+    # Every half, or they disagree: the database is what the running process reads,
+    # the config file is what the next "run.py start" comes up with, and the host key
+    # is what a container Docker starts again by itself comes up with — its own
+    # environment being the one it was created with, older than this.
+    value = "1" if args.unsafe_disable_auth else "0"
+    if put_runtime_settings({"auth_disabled": value, "auth_disabled_host": value}):
+        puts("Applied to the running instance immediately, and kept for the next start.", color=colors.green)
+    else:
+        puts("Firegex is not running: the change is kept for the next start.", color=colors.yellow)
+    # Only when nothing on this same command line is about to set one: warning here about
+    # a password that is two lines away from existing would be a warning about nothing.
+    if not args.unsafe_disable_auth and args.password is None \
+            and get_runtime_setting("password") is None:
+        # Otherwise the interface answers with the "choose a password" screen and the
+        # operator has no idea which of the two things they did caused it.
+        puts("There is no password set, so firegex will ask for one to be chosen.", color=colors.yellow)
+        puts("Set it here instead with 'python3 run.py config --password'.", color=colors.yellow)
+
+
+def configure_password():
+    password = args.password or ask_password("a new password")
+    if len(password) < 8:
+        fail("Error: The password has to be at least 8 char long")
+    if not put_runtime_settings({"password": hash_psw(password)}):
+        fail("Error: Firegex is not running and no standalone data found.")
+    puts("Password changed successfully! It will take effect immediately.", color=colors.green)
+
+    # Setting a password is asking for one to be asked for. A password that is stored
+    # and not in force is worse than no password, because it reads as one — so when
+    # authentication is off, this turns it back on rather than reporting success and
+    # leaving every caller an administrator. Both halves, or the two would disagree
+    # until the next restart: the database is what the running process reads, the
+    # config file is what the next one comes up with.
+    #
+    # Not when the same command line also said otherwise. --unsafe-disable-auth
+    # passed here is an explicit instruction and wins; --keep-auth-disabled is for
+    # the one case where storing a password without putting it in force is the point
+    # — an instance held open behind a proxy that authenticates, with a password kept
+    # ready for the day it is not.
+    if get_runtime_setting("auth_disabled") != "1":
         return
-    
-    if hasattr(args, 'port') and args.port is not None:
-        if args.port < 1 or args.port > 65535:
-            puts("Error: Port must be between 1 and 65535", color=colors.red)
-            exit(1)
-        config["port"] = args.port
-        config_changed = True
-        puts(f"Port set to: {args.port}", color=colors.green)
-    
-    if hasattr(args, 'host') and args.host is not None:
-        config["host"] = args.host
-        config_changed = True
-        puts(f"Host set to: {args.host}", color=colors.green)
-    
-    if hasattr(args, 'socket_dir') and args.socket_dir is not None:
-        config["socket_dir"] = args.socket_dir
-        config_changed = True
-        puts(f"Socket dir set to: {args.socket_dir}", color=colors.green)
+    if args.keep_auth_disabled or "unsafe_disable_auth" in args.given:
+        puts("Authentication stays disabled, so nothing asks for it yet.", color=colors.yellow)
+        puts("Put it in force with 'python3 run.py config --no-unsafe-disable-auth'.", color=colors.yellow)
+        return
+    save_config({**load_config(), "unsafe_disable_auth": False})
+    put_runtime_settings({"auth_disabled": "0", "auth_disabled_host": "0"})
+    puts("Authentication was disabled on this instance: turned back on, so the new "
+         "password is asked for.", color=colors.green, is_bold=True)
+    puts("Pass --keep-auth-disabled to store a password without putting it in force.",
+         color=colors.yellow)
 
-    if hasattr(args, 'allowed_ips') and args.allowed_ips is not None:
-        config["allowed_ips"] = args.allowed_ips
-        config_changed = True
-        puts(f"Allowed IPs set to: {args.allowed_ips}", color=colors.green)
 
-    if hasattr(args, 'proxy_ip_header') and args.proxy_ip_header is not None:
-        config["proxy_ip_header"] = args.proxy_ip_header
-        config_changed = True
-        puts(f"Proxy IP header set to: {args.proxy_ip_header}", color=colors.green)
-    
-    if getattr(args, 'unsafe_disable_auth', None) is not None:
-        config["unsafe_disable_auth"] = args.unsafe_disable_auth
-        config_changed = True
-        if args.unsafe_disable_auth:
-            puts("Authentication disabled: every request reaching firegex becomes a full administrator", color=colors.red, is_bold=True)
-        else:
-            puts("Authentication enabled", color=colors.green)
-        # Every half, or they disagree: the database is what the running process reads,
-        # the config file is what the next `run.py start` comes up with, and the host key
-        # is what a container Docker starts again by itself comes up with — its own
-        # environment being the one it was created with, older than this.
-        value = "1" if args.unsafe_disable_auth else "0"
-        applied = put_runtime_settings({"auth_disabled": value, "auth_disabled_host": value})
-        if applied:
-            puts("Applied to the running instance immediately, and kept for the next start.", color=colors.green)
-        else:
-            puts("Firegex is not running: the change is kept for the next start.", color=colors.yellow)
-        # Only when nothing on this same command line is about to set one: the password
-        # block runs after this one, so warning here about a password that is two lines
-        # away from existing would be a warning about nothing.
-        setting_one_now = getattr(args, 'password', None) is not None
-        if not args.unsafe_disable_auth and not setting_one_now \
-                and get_runtime_setting("password") is None:
-            # Otherwise the interface answers with the "choose a password" screen and the
-            # operator has no idea which of the two things they did caused it.
-            puts("There is no password set, so firegex will ask for one to be chosen.", color=colors.yellow)
-            puts("Set it here instead with 'python3 run.py config --password'.", color=colors.yellow)
-    
-    if hasattr(args, 'password') and args.password is not None:
-        new_password = args.password
-        if new_password == "":
-            # No value was passed on the command line: prompt for it interactively
-            # (masked input), so the new password never lands in shell history or `ps`.
-            while True:
-                puts("Insert a new password for firegex: ", end="", color=colors.yellow, is_bold=True, flush=True)
-                new_password = getpass.getpass("")
-                if len(new_password) < 8:
-                    puts("The password has to be at least 8 char long", color=colors.red, is_bold=True, flush=True)
-                else:
-                    break
-            puts("Confirm the password: ", end="", color=colors.yellow, is_bold=True, flush=True)
-            if getpass.getpass("") != new_password:
-                puts("Passwords don't match!", color=colors.red, is_bold=True, flush=True)
-                exit(1)
-        elif len(new_password) < 8:
-            puts("Error: The password has to be at least 8 char long", color=colors.red)
-            exit(1)
-
-        # The hash travels as a plain argv item rather than interpolated into source, so
-        # it never needs shell or Python-string escaping.
-        if not put_runtime_settings({"password": hash_psw(new_password)}):
-            puts("Error: Firegex is not running and no standalone data found.", color=colors.red)
-            exit(1)
-        puts("Password changed successfully! It will take effect immediately.", color=colors.green)
-
-        # Setting a password is asking for one to be asked for. A password that is stored
-        # and not in force is worse than no password, because it reads as one — so when
-        # authentication is off, this turns it back on rather than reporting success and
-        # leaving every caller an administrator. Both halves, or the two would disagree
-        # until the next restart: the database is what the running process reads, the
-        # config file is what the next one comes up with.
-        #
-        # Not when the same command line also said otherwise. `--unsafe-disable-auth`
-        # passed here is an explicit instruction and wins; `--keep-auth-disabled` is for
-        # the one case where storing a password without putting it in force is the point
-        # — an instance held open behind a proxy that authenticates, with a password kept
-        # ready for the day it is not.
-        asked_otherwise = (getattr(args, 'unsafe_disable_auth', None) is not None
-                           or getattr(args, 'keep_auth_disabled', False))
-        if get_runtime_setting("auth_disabled") == "1":
-            if asked_otherwise:
-                puts("Authentication stays disabled, so nothing asks for it yet.", color=colors.yellow)
-                puts("Put it in force with 'python3 run.py config --no-unsafe-disable-auth'.", color=colors.yellow)
-            else:
-                config["unsafe_disable_auth"] = False
-                put_runtime_settings({"auth_disabled": "0", "auth_disabled_host": "0"})
-                puts("Authentication was disabled on this instance: turned back on, so the new "
-                     "password is asked for.", color=colors.green, is_bold=True)
-                puts("Pass --keep-auth-disabled to store a password without putting it in force.",
-                     color=colors.yellow)
-
-        config_changed = True
-
-    # Folded in before this command was reached, like every other persisted flag; said
-    # out loud here, or `config --env ...` would report having changed nothing while
-    # having changed something.
-    if getattr(args, 'env', None):
-        extra = config.get("env") or {}
-        for item in args.env:
-            key = item.split("=", 1)[0].strip()
-            if key in extra:
-                puts(f"{key} set to: {extra[key]}", color=colors.green)
-            else:
-                puts(f"{key} removed", color=colors.green)
-        puts("It reaches the container on the next start or restart.", color=colors.yellow)
-        config_changed = True
-
-    if config_changed:
-        if save_config(config):
-            puts(f"Configuration saved to {g.configfile}", color=colors.green)
-        else:
-            puts("Failed to save configuration", color=colors.red)
-            exit(1)
-    else:
+def configure() -> int:
+    """Handle config command"""
+    if args.show:
+        show_config()
+        return 0
+    if not args.given and args.password is None:
         puts("No configuration changes specified. Use --show to view current configuration.", color=colors.yellow)
+        return 0
+    # Stored already, as with any command that takes these: what is left is to say so, and
+    # to reach the running instance with the two that can.
+    for name in ("port", "host", "socket_dir", "threads", "allowed_ips", "proxy_ip_header"):
+        if name in args.given:
+            puts(f"{name.replace('_', ' ').capitalize()} set to: {args.given[name]}", color=colors.green)
+    for item in args.given.get("env", ()):
+        key = item.split("=", 1)[0].strip()
+        puts(f"{key} set to: {args.env[key]}" if key in args.env else f"{key} removed", color=colors.green)
+    if set(args.given) - {"unsafe_disable_auth"}:
+        puts("It applies on the next start or restart.", color=colors.yellow)
+    if "unsafe_disable_auth" in args.given:
+        configure_auth()
+    if args.password is not None:
+        configure_password()
+    puts(f"Configuration saved to {g.configfile}", color=colors.green)
+    return 0
 
-def status_standalone():
-    """Show standalone mode status"""
-    puts("Standalone mode status:", color=colors.cyan, is_bold=True)
-    
-    # Check if running
-    if is_standalone_running():
-        pid = read_pid_file()
-        puts(f"Status: Running (PID: {pid})", color=colors.green)
-        puts(f"Web interface: {get_web_interface_url()}", color=colors.cyan)
-    else:
-        puts("Status: Not running", color=colors.red)
-        if os.path.exists(g.rootfs_path):
-            puts(f"Rootfs: Available ({g.rootfs_path})", color=colors.white)
-        else:
-            puts("Rootfs: Not available", color=colors.yellow)
 
-def main():
-    
-    # Check if we should use standalone mode
-    if should_use_standalone():
+def main() -> int:
+    g.standalone_mode = should_use_standalone()
+    if g.standalone_mode:
         if not is_linux():
             puts("Standalone mode only works on Linux!", color=colors.red)
-            puts("Please install Docker and Docker Compose.", color=colors.red)
-            exit(1)
-        
-        g.standalone_mode = True
-        if args.standalone:
-            puts("Standalone mode forced by --standalone option", color=colors.cyan)
-        elif is_standalone_running():
-            puts("Standalone mode already running, using it", color=colors.cyan)
-        else:
-            puts("Docker not available or in rootless mode, using standalone mode", color=colors.yellow)
-        
-        # Ensure we have root privileges for standalone mode operations
+            fail("Please install Docker and Docker Compose.")
+        if args.command != "config":
+            puts("Using standalone mode" if args.standalone or standalone_pid() else
+                 "Docker not available or in rootless mode, using standalone mode", color=colors.cyan)
         if not is_root():
             puts("Standalone mode requires root privileges. 'sudo' will be used.", color=colors.yellow)
-        
-        if args.command == "start" or args.command is None:
-            # Check if already running
-            if is_standalone_running():
-                pid = read_pid_file()
-                puts(f"Firegex is already running in standalone mode! (PID: {pid})", color=colors.yellow)
-                puts(f"Web interface available at: {get_web_interface_url()}", color=colors.cyan)
-                return
-            
-            if not setup_standalone_rootfs():
-                exit(1)
-            if not setup_standalone_mounts():
-                exit(1)
-            run_standalone()
-        elif args.command == "stop":
-            stop_standalone()
-        elif args.command == "status":
-            status_standalone()
-        elif args.command == "restart":
-            stop_standalone()
-            if not setup_standalone_mounts():
-                exit(1)
-            run_standalone()
-        elif args.command == "config":
-            handle_config_command(args)
-        else:
-            puts("Command not supported in standalone mode", color=colors.red)
-            exit(1)
-            
-        # Handle clear option for standalone mode
-        if args.clear:
-            clear_standalone()
-            
-        return
-    
-    # Original Docker-based logic
-    sudo = "sudo " if g.docker_sudo else ""
-    if not cmd_check(f"{sudo}docker --version"):
-        puts("Docker not found! please install docker and docker compose!", color=colors.red)
-        exit()
-    elif not cmd_check(f"{sudo}docker-compose --version") and not cmd_check(f"{sudo}docker compose --version"):
-        puts("Docker compose not found! please install docker compose!", color=colors.red)
-        exit()
-    if not cmd_check(f"{sudo}docker ps"):
-        puts("Cannot use docker, the user hasn't the permission or docker isn't running", color=colors.red)
-        exit()
-    
-    if not is_linux():
-        sep()
-        puts("--- WARNING ---", color=colors.yellow)
-        puts("You are not in a linux machine, the firewall will not work in this machine.", color=colors.red)
-        sep()
-    elif not nfqueue_exists():
-        sep()
-        puts("--- WARNING ---", color=colors.yellow)
-        puts("The nfqueue kernel module seems not loaded, some features of firegex may not work.", color=colors.red)
-        sep()
-    
+
+    if args.command == "config":
+        return configure()
+    clear = standalone_clear if g.standalone_mode else docker_clear
+    if args.clear and args.command != "stop":
+        clear()
+    code = 0
     if args.command:
-        match args.command:
-            case "start":
-                if check_already_running():
-                    puts("Firegex is already running! use --help to see options useful to manage firegex execution", color=colors.yellow)
-                else:
-                    puts("Firegex", color=colors.yellow, end="")
-                    puts(" will start on port ", end="")
-                    puts(f"{args.port}", color=colors.cyan)
-                    warn_if_auth_disabled()
-                    write_compose(skip_password=False)
-                    if not g.build:
-                        puts(f"Downloading docker image from github packages '{sudo}docker pull ghcr.io/pwnzer0tt1/firegex'", color=colors.green)
-                        cmd_check(f"{sudo}docker pull ghcr.io/pwnzer0tt1/firegex:{args.version}", print_output=True)
-                    puts("Running 'docker compose up -d --build'\n", color=colors.green)
-                    composecmd("up -d --build", g.composefile)
-            case "compose":
-                write_compose()
-                compose_cmd = " ".join(args.compose_args)
-                puts(f"Running 'docker compose {compose_cmd}'\n", color=colors.green)
-                composecmd(compose_cmd, g.composefile)
-            case "restart":
-                if check_already_running():
-                    warn_if_auth_disabled()
-                    write_compose()
-                    # A plain `restart` preserves the old container environment, so
-                    # changes to access-control options would not take effect.
-                    puts("Running 'docker compose up -d --force-recreate'\n", color=colors.green)
-                    composecmd("up -d --force-recreate", g.composefile)
-                else:
-                    puts("Firegex is not running!" , color=colors.red, is_bold=True, flush=True)
-            case "stop":
-                if check_already_running():
-                    write_compose()
-                    puts("Running 'docker compose down'\n", color=colors.green)
-                    composecmd("down", g.composefile)
-                else:
-                    puts("Firegex is not running!" , color=colors.red, is_bold=True, flush=True)
-            case "status":
-                if check_already_running():
-                    puts("Firegex is running in Docker mode", color=colors.green)
-                    puts(f"Web interface: {get_web_interface_url()}", color=colors.cyan)
-                else:
-                    puts("Firegex is not running", color=colors.red)
-            case "config":
-                handle_config_command(args)
-
-    if args.command not in ("config", "status"):
-        write_compose()
-    
-    if args.clear:
-        if volume_exists():
-            delete_volume()
-        else:
-            puts("Firegex volume not found!", color=colors.red)
-
-    if "logs" in args and args.logs:
-        composecmd("logs -f")
+        run = {
+            "start": (docker_start, standalone_start),
+            "stop": (docker_stop, standalone_stop),
+            "restart": (docker_restart, standalone_restart),
+            "status": (docker_status, standalone_status),
+            "compose": (docker_compose, None),
+        }[args.command][g.standalone_mode]
+        if run is None:
+            fail("Command not supported in standalone mode")
+        code = run()
+    if args.clear and args.command == "stop":
+        clear()
+    if args.logs and code == 0:
+        return subprocess.run([*sudo(), "tail", "-f", g.log_file]).returncode \
+            if g.standalone_mode else compose("logs", "-f")
+    return code
 
 
 if __name__ == "__main__":
     try:
-        main()
+        sys.exit(main())
     except KeyboardInterrupt:
         print()

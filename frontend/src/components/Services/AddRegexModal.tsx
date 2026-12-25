@@ -2,28 +2,9 @@ import { Alert, Button, Group, Modal, SegmentedControl, Space, Switch, Text, Tex
 import { useForm } from '@mantine/form';
 import { useQueryClient } from '@tanstack/react-query';
 import { useEffect, useState } from 'react';
-import { okNotify } from '../../js/utils';
+import { decodePattern, encodePattern, getErrorMessage, okNotify } from '../../js/utils';
 import RegexDebugger from './RegexDebugger';
-import { Mode, Regex, serviceQueryKey, services, Transport } from './utils';
-
-/** UTF-8 bytes to base64, because the API carries a pattern as bytes. */
-const encode = (text: string) => {
-    const bytes = new TextEncoder().encode(text)
-    let binary = ""
-    for (const byte of bytes) binary += String.fromCharCode(byte)
-    return btoa(binary)
-}
-
-/** UTF-8 text out of the base64 the API carries. */
-const decode = (b64: string) => {
-    try {
-        const binary = atob(b64)
-        const bytes = Uint8Array.from(binary, c => c.charCodeAt(0))
-        return new TextDecoder().decode(bytes)
-    } catch {
-        return ""
-    }
-}
+import { Mode, Regex, serviceQueryKey, services } from './utils';
 
 /**
  * Add a pattern, or change one that is already there.
@@ -34,13 +15,11 @@ const decode = (b64: string) => {
  * is the pattern text itself, where the counter is reset because a count is about what
  * a rule matched and the rule now matches something else.
  */
-export default function AddRegexModal({ opened, onClose, serviceId, filterId, transport, edit }: {
+export default function AddRegexModal({ opened, onClose, serviceId, filterId, edit }: {
     opened: boolean,
     onClose: () => void,
     serviceId: string,
     filterId: string,
-    /** The service's network layer, which decides whether rewriting is possible at all. */
-    transport?: string,
     /** When given, the modal edits this pattern instead of adding one. */
     edit?: Regex,
 }) {
@@ -62,7 +41,7 @@ export default function AddRegexModal({ opened, onClose, serviceId, filterId, tr
         if (!opened) return
         setError(null)
         if (edit) form.setValues({
-            regex: decode(edit.regex),
+            regex: decodePattern(edit.regex),
             mode: edit.mode,
             case_sensitive: edit.case_sensitive,
         })
@@ -74,26 +53,16 @@ export default function AddRegexModal({ opened, onClose, serviceId, filterId, tr
     const submit = async (values: typeof form.values) => {
         setSubmitting(true)
         setError(null)
-        const body = {
-            regex: encode(values.regex),
-            mode: values.mode,
-            case_sensitive: values.case_sensitive,
-        }
-        try {
-            const err = edit
-                ? await services.editRegex(serviceId, filterId, edit.regex_id, body)
-                : await services.addRegex(serviceId, filterId, body)
-            if (err) setError(err)
-            else {
-                okNotify(edit ? "Pattern updated" : "Pattern added",
-                    "It is already in force; no connection was dropped")
-                queryClient.invalidateQueries({ queryKey: serviceQueryKey })
-                close()
-            }
-        } catch (err) {
-            setError(`${err}`)
-        }
+        const body = { ...values, regex: encodePattern(values.regex) }
+        const err = await (edit
+            ? services.editRegex(serviceId, filterId, edit.regex_id, body)
+            : services.addRegex(serviceId, filterId, body)).catch(getErrorMessage)
         setSubmitting(false)
+        if (err) { setError(err); return }
+        okNotify(edit ? "Pattern updated" : "Pattern added",
+            "It is already in force; no connection was dropped")
+        queryClient.invalidateQueries({ queryKey: serviceQueryKey })
+        close()
     }
 
     return <>
@@ -104,8 +73,6 @@ export default function AddRegexModal({ opened, onClose, serviceId, filterId, tr
                     styles={{ input: { fontFamily: 'monospace' } }}
                     {...form.getInputProps('regex')} />
                 <Space h="md" />
-
-                
 
                 <Text size="sm" fw={500}>Which direction to match</Text>
                 <Text size="xs" c="dimmed" mb={6}>

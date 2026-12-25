@@ -33,6 +33,8 @@
 /.firegex-conf.json
 
 /.firegex-standalone.pid
+/.firegex-standalone.log
+/.firegexfs-*
 
 /firegexfs/**
 /firegexfs

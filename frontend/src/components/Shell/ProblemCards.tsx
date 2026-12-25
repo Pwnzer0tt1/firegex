@@ -1,11 +1,8 @@
 import { Button } from '@mantine/core'
 import { TbBell } from 'react-icons/tb'
-import { useQueryClient } from '@tanstack/react-query'
-import { useState } from 'react'
 import { useNavigate } from 'react-router'
 import { useNavbarStore, useProblemPrefsStore, useProblemStripStore } from '../../js/store'
-import { errorNotify } from '../../js/utils'
-import { serviceQueryKey, services } from '../Services/utils'
+import { services, useServiceAction } from '../Services/utils'
 import { StripProblem } from './problems'
 import { Dot, toneColor } from './ui'
 
@@ -20,9 +17,8 @@ const MAX_CARDS = 3
  */
 export function ProblemAction({ problem, onDone }: { problem: StripProblem, onDone?: () => void }) {
     const navigate = useNavigate()
-    const queryClient = useQueryClient()
     const closeNav = useNavbarStore(s => s.closeNav)
-    const [busy, setBusy] = useState(false)
+    const { busy, run } = useServiceAction()
 
     if (problem.action === "open") {
         return <Button size="compact-sm" variant="default" onClick={() => {
@@ -33,18 +29,8 @@ export function ProblemAction({ problem, onDone }: { problem: StripProblem, onDo
     }
 
     const start = async () => {
-        setBusy(true)
-        try {
-            const err = await services.start(problem.service.service_id)
-            if (err) errorNotify(`Could not start ${problem.service.name}`, err)
-            else {
-                queryClient.invalidateQueries({ queryKey: serviceQueryKey })
-                onDone?.()
-            }
-        } catch (err) {
-            errorNotify(`Could not start ${problem.service.name}`, `${err}`)
-        }
-        setBusy(false)
+        if (await run(() => services.start(problem.service.service_id), `Could not start ${problem.service.name}`))
+            onDone?.()
     }
     return <Button size="compact-sm" variant="default" loading={busy} onClick={start}>Start</Button>
 }

@@ -20,17 +20,17 @@
 use std::collections::HashMap;
 use std::io;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use tokio::net::UdpSocket;
+use tokio::task::JoinSet;
 
-use crate::proxy::{ProxyStats, Slot};
 use crate::filter::{
-    next_connection_id, ChainHandle, ChainSessions, ConnectionId, ConnectionMeta, Direction,
-    FilterChain, Verdict, L4,
+    ChainHandle, ChainSessions, ConnectionMeta, Direction, OpenConnection, Verdict, L4,
 };
+use crate::proxy::{Admitted, ProxyStats};
 
 /// The largest datagram this relay will carry. Comfortably past the practical MTU and
 /// past anything a filter is going to be shown in one piece.
@@ -60,18 +60,37 @@ struct Flow {
     /// was a second in which no other client's was even read, and the socket buffer
     /// overflowing behind it dropped theirs.
     to_service: tokio::sync::mpsc::Sender<Vec<u8>>,
-    forward_task: tokio::task::JoinHandle<()>,
-    connection: ConnectionId,
-    /// What this flow is judged by: the service's chain, or no chain at all for a flow
-    /// admitted past the limit because the operator chose to forward what does not fit.
-    /// Decided once, when the flow opens — the same trade a TCP connection admitted past
-    /// the limit makes for its whole life.
-    chain: ChainHandle,
-    reply_task: tokio::task::JoinHandle<()>,
-    last_seen: Instant,
-    /// This flow's place in the service's count of what it is carrying, released when the
-    /// flow is. Held for the side effect of dropping it.
-    _slot: Slot,
+    /// When either end last said anything. Shared with the task that carries the answers,
+    /// because a flow can live on those alone.
+    last_seen: Arc<LastSeen>,
+    /// Judging what the client sends, and carrying the answers back. Both end with the flow.
+    _tasks: JoinSet<()>,
+    /// This flow to the filters, told it is over when the flow goes.
+    _connection: OpenConnection,
+    /// This flow's place in the service's count of what it is carrying.
+    _place: Admitted,
+}
+
+/// A moment, in milliseconds since the flow opened.
+struct LastSeen {
+    since: tokio::time::Instant,
+    at_ms: AtomicU64,
+}
+
+impl LastSeen {
+    fn now() -> Self {
+        Self { since: tokio::time::Instant::now(), at_ms: AtomicU64::new(0) }
+    }
+
+    fn touch(&self) {
+        self.at_ms.store(self.since.elapsed().as_millis() as u64, Ordering::Relaxed);
+    }
+
+    fn silent_for(&self) -> Duration {
+        self.since
+            .elapsed()
+            .saturating_sub(Duration::from_millis(self.at_ms.load(Ordering::Relaxed)))
+    }
 }
 
 /// One protected address, relayed.
@@ -148,8 +167,12 @@ impl UdpRelay {
                         continue;
                     }
                 },
+                // The only thing that ends a UDP flow: there is no close to observe. Without
+                // it a service would accumulate one set of filter state — and, for a Python
+                // filter, one set of module globals — per client address for as long as it
+                // ran.
                 _ = sweep.tick() => {
-                    self.expire(&mut flows);
+                    flows.retain(|_, flow| flow.last_seen.silent_for() <= IDLE);
                     continue;
                 }
             };
@@ -165,42 +188,16 @@ impl UdpRelay {
                     // hundredths of a second, took four hundred descriptors and held
                     // them for a minute after the sender had gone.
                     //
-                    // Counted in the **same** number as the service's TCP connections,
-                    // because they spend the same descriptors and the limit is one budget:
-                    // it was a count of this relay's own flows, so a service with three UDP
+                    // Counted in the **same** number as the service's TCP connections: it
+                    // was a count of this relay's own flows, so a service with three UDP
                     // addresses could hold three times its limit in flows and every one of
                     // them beside a full complement of TCP connections.
-                    let live = self.stats.live.fetch_add(1, Ordering::Relaxed) + 1;
-                    let slot = Slot(Arc::clone(&self.stats));
-                    let limit = self.max_flows;
-                    let over = limit > 0 && live > limit as u64;
-                    let chain = if over {
-                        self.stats.over_limit.fetch_add(1, Ordering::Relaxed);
-                        if !self.stats.warned_limit.swap(true, Ordering::Relaxed) {
-                            crate::diag!(
-                                "[warn] [udp] {limit} concurrent connections and flows \
-                                 reached; new flows are being {} until it clears",
-                                if self.over_limit_forwards { "carried unfiltered" } else { "dropped" },
-                            );
-                        }
-                        if !self.over_limit_forwards {
-                            drop(slot);
-                            continue;
-                        }
-                        // Carried as a flow of its own, with no chain in front of it. It
-                        // used to be a datagram sent from a socket closed straight after,
-                        // so the service's answer reached a port nobody was listening on:
-                        // the request went through and the client never heard back, which
-                        // is not what forwarding is for.
-                        ChainHandle::new(FilterChain::empty())
-                    } else {
-                        if live * 2 <= limit as u64 {
-                            // Armed again once there is real room, as on the TCP side.
-                            self.stats.warned_limit.store(false, Ordering::Relaxed);
-                        }
-                        self.chain.clone()
+                    let Some(place) =
+                        self.stats.admit(self.max_flows, self.over_limit_forwards, "udp")
+                    else {
+                        continue;
                     };
-                    match self.open(client, chain, slot).await {
+                    match self.open(client, place).await {
                         Ok(flow) => {
                             self.stats.accepted.fetch_add(1, Ordering::Relaxed);
                             flows.entry(client).or_insert(flow)
@@ -212,7 +209,7 @@ impl UdpRelay {
                     }
                 }
             };
-            flow.last_seen = Instant::now();
+            flow.last_seen.touch();
             match flow.to_service.try_send(buf[..len].to_vec()) {
                 Ok(()) => {}
                 Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
@@ -221,110 +218,97 @@ impl UdpRelay {
                 // Its task is gone — it only ends when the flow does — so the flow goes
                 // too, and the client's next datagram opens a new one.
                 Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
-                    if let Some(flow) = flows.remove(&client) {
-                        flow.close();
-                    }
+                    flows.remove(&client);
                 }
             }
         }
     }
 
     /// Start relaying one client's flow: a socket towards the service, a task judging and
-    /// sending on what the client sends, and one carrying the answers back, all by
-    /// `chain`.
-    async fn open(&self, client: SocketAddr, chain: ChainHandle, slot: Slot) -> io::Result<Flow> {
-        let upstream = if self.spoof_source {
-            match crate::transparent::connect_as_udp(client.ip(), self.upstream, self.self_mark).await {
-                Ok(s) => s,
-                Err(e) => {
-                    self.stats.source_spoof_failures.fetch_add(1, Ordering::Relaxed);
-                    if !self.stats.warned_spoof.swap(true, Ordering::Relaxed) {
-                        crate::diag!(
-                            "[warn] [udp] cannot reach {} as {}: {e}. \
-                             Falling back to our own address — the service will not see real client IPs.",
-                            self.upstream,
-                            client.ip()
-                        );
-                    }
-                    crate::transparent::connect_plain_udp(self.upstream, self.self_mark).await?
-                }
-            }
+    /// sending on what the client sends, and one carrying the answers back.
+    ///
+    /// Which chain judges them is decided here, once: a flow admitted past the limit because
+    /// the operator chose to forward what does not fit has none for its whole life, the same
+    /// trade a TCP connection makes. It is carried as a flow all the same. It used to be a
+    /// datagram sent from a socket closed straight after, so the service's answer reached a
+    /// port nobody was listening on.
+    async fn open(&self, client: SocketAddr, place: Admitted) -> io::Result<Flow> {
+        use crate::transparent::{connect_as_udp, connect_plain_udp};
+        let as_client = if self.spoof_source {
+            connect_as_udp(client.ip(), self.upstream, self.self_mark)
+                .await
+                .inspect_err(|e| {
+                    self.stats
+                        .lost_the_client_address("udp", self.upstream, client, &e.to_string())
+                })
+                .ok()
         } else {
-            crate::transparent::connect_plain_udp(self.upstream, self.self_mark).await?
+            None
         };
-        let upstream = Arc::new(upstream);
+        let upstream = Arc::new(match as_client {
+            Some(socket) => socket,
+            None => connect_plain_udp(self.upstream, self.self_mark).await?,
+        });
 
-        let connection = next_connection_id();
+        let chain = place.chain(&self.chain);
         // Told once, before any datagram of this flow is judged. `client` is the real
         // peer: a filter reads who is talking, and that stays true whatever address the
         // relay dials from.
-        chain.current().connection_opened(
-            connection,
-            &ConnectionMeta {
-                client,
-                server: self.upstream,
-                l4: L4::Udp,
-            },
-        );
-
+        let connection =
+            chain.open(&ConnectionMeta { client, server: self.upstream, l4: L4::Udp });
+        let last_seen = Arc::new(LastSeen::now());
         let refused = Arc::new(AtomicBool::new(false));
+        let judge = |direction| Judge {
+            chain: chain.clone(),
+            sessions: ChainSessions::new(connection.id()),
+            direction,
+            refused: Arc::clone(&refused),
+            stats: Arc::clone(&self.stats),
+        };
         let (to_service, datagrams) = tokio::sync::mpsc::channel(FLOW_QUEUE);
-        let forward_task = tokio::spawn(forward(
+        let mut tasks = JoinSet::new();
+        tasks.spawn(forward(
             datagrams,
             Arc::clone(&upstream),
             self.upstream,
-            chain.clone(),
-            connection,
-            Arc::clone(&refused),
-            Arc::clone(&self.stats),
+            judge(Direction::ClientToServer),
         ));
-        let reply_task = tokio::spawn(replies(
-            Arc::clone(&upstream),
+        tasks.spawn(replies(
+            upstream,
             Arc::clone(&self.listener),
             client,
-            chain.clone(),
-            connection,
-            Arc::clone(&refused),
-            Arc::clone(&self.stats),
+            judge(Direction::ServerToClient),
+            Arc::clone(&last_seen),
         ));
-
-        Ok(Flow {
-            to_service,
-            forward_task,
-            connection,
-            chain,
-            reply_task,
-            last_seen: Instant::now(),
-            _slot: slot,
-        })
-    }
-
-    /// Release the flows nothing has been heard from.
-    ///
-    /// The only thing that ends a UDP flow: there is no close to observe. Without it a
-    /// service would accumulate one set of filter state — and, for a Python filter, one
-    /// set of module globals — per client address for as long as it ran.
-    fn expire(&self, flows: &mut HashMap<SocketAddr, Flow>) {
-        let now = Instant::now();
-        let done: Vec<SocketAddr> = flows
-            .iter()
-            .filter(|(_, flow)| now.duration_since(flow.last_seen) > IDLE)
-            .map(|(addr, _)| *addr)
-            .collect();
-        for addr in done {
-            if let Some(flow) = flows.remove(&addr) {
-                flow.close();
-            }
-        }
+        Ok(Flow { to_service, last_seen, _tasks: tasks, _connection: connection, _place: place })
     }
 }
 
-impl Flow {
-    /// Let go of everything this flow holds, and tell the filters it is over.
-    fn close(self) {
-        self.forward_task.abort();
-        self.reply_task.abort();
-        self.chain.current().connection_closed(self.connection);
+/// One direction of a flow in front of the filters, with its own position in them, exactly
+/// as the TCP pumps keep theirs.
+struct Judge {
+    chain: ChainHandle,
+    sessions: ChainSessions,
+    direction: Direction,
+    /// The flow's, shared by both directions: refusals are counted once per flow, because
+    /// the number they go into is compared with the flows seen.
+    refused: Arc<AtomicBool>,
+    stats: Arc<ProxyStats>,
+}
+
+impl Judge {
+    /// Whether this datagram may go on. There is no connection to close, so not going on is
+    /// the whole of what refusing it can mean here.
+    async fn passes(&mut self, datagram: &[u8]) -> bool {
+        // Re-read the handle every datagram, so a chain swapped in mid-flow takes effect
+        // without anyone losing their session.
+        let chain = self.chain.current();
+        let verdict = chain.run(self.direction, datagram, &mut self.sessions).await;
+        let passes = matches!(verdict, Verdict::Accept);
+        if !passes && !self.refused.swap(true, Ordering::Relaxed) {
+            self.stats.closed_by_filter.fetch_add(1, Ordering::Relaxed);
+        }
+        passes
     }
 }
 
@@ -333,26 +317,10 @@ async fn forward(
     mut datagrams: tokio::sync::mpsc::Receiver<Vec<u8>>,
     upstream: Arc<UdpSocket>,
     service: SocketAddr,
-    chain: ChainHandle,
-    connection: ConnectionId,
-    refused: Arc<AtomicBool>,
-    stats: Arc<ProxyStats>,
+    mut judge: Judge,
 ) {
-    // This direction's own filter state, exactly as the TCP pumps keep theirs.
-    let mut sessions = ChainSessions::new(connection);
     while let Some(datagram) = datagrams.recv().await {
-        // Re-read the handle every datagram, so a chain swapped in mid-flow takes effect
-        // without anyone losing their session.
-        let verdict = chain
-            .current()
-            .run(Direction::ClientToServer, &datagram, &mut sessions)
-            .await;
-        if let Verdict::Reject(_) = verdict {
-            // There is no connection to close, so refusing the datagram is the whole of
-            // what refusing can mean here.
-            if !refused.swap(true, Ordering::Relaxed) {
-                stats.closed_by_filter.fetch_add(1, Ordering::Relaxed);
-            }
+        if !judge.passes(&datagram).await {
             continue;
         }
         if let Err(e) = upstream.send(&datagram).await {
@@ -370,13 +338,9 @@ async fn replies(
     upstream: Arc<UdpSocket>,
     listener: Arc<UdpSocket>,
     client: SocketAddr,
-    chain: ChainHandle,
-    connection: ConnectionId,
-    refused: Arc<AtomicBool>,
-    stats: Arc<ProxyStats>,
+    mut judge: Judge,
+    last_seen: Arc<LastSeen>,
 ) {
-    // This direction's own filter state, exactly as the TCP pumps keep theirs.
-    let mut sessions = ChainSessions::new(connection);
     let mut buf = vec![0u8; MAX_DATAGRAM];
     loop {
         let len = match upstream.recv(&mut buf).await {
@@ -393,22 +357,15 @@ async fn replies(
                 return;
             }
         };
-        let verdict = chain
-            .current()
-            .run(Direction::ServerToClient, &buf[..len], &mut sessions)
-            .await;
-        let payload: &[u8] = match &verdict {
-            Verdict::Accept => &buf[..len],
-            // There is no connection to close, so refusing the datagram is the whole of
-            // what refusing can mean here. The client simply never receives it.
-            Verdict::Reject(_) => {
-                if !refused.swap(true, Ordering::Relaxed) {
-                    stats.closed_by_filter.fetch_add(1, Ordering::Relaxed);
-                }
-                continue;
-            }
-        };
-        if let Err(e) = listener.send_to(payload, client).await {
+        // A client that asked once and is being sent the answer for minutes — a stream, a
+        // subscription, a game's state — is a flow in use. Only what the client sent used to
+        // count, so one like that was cut off after `IDLE` in the middle of it.
+        last_seen.touch();
+        let datagram = &buf[..len];
+        if !judge.passes(datagram).await {
+            continue;
+        }
+        if let Err(e) = listener.send_to(datagram, client).await {
             crate::diag_throttled!("[warn] [udp] answers that could not be delivered", 5, 10, "[warn] [udp] cannot answer {client}: {e}");
         }
     }

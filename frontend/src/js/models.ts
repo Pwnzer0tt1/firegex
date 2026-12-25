@@ -9,8 +9,7 @@ export type ServerResponseToken = {
 
 export type LoginResponse = {
     status?:string,
-    access_token:string,
-    token_type:string
+    access_token?:string
 }
 
 export type ServerStatusResponse = {
@@ -32,30 +31,4 @@ export type ChangePassword = {
 export type IpInterface = {
     name:string,
     addr:string
-}
-
-export type RegexFilter = {
-    id:number,
-    service_id:string,
-    regex:string
-    is_case_sensitive:boolean,
-    mode:string //C S B => C->S S->C BOTH
-    n_packets:number,
-    active:boolean
-}
-
-export type RegexAddForm = {
-    service_id:string,
-    regex:string,
-    is_case_sensitive:boolean,
-    mode:string, // C->S S->C BOTH,
-    active: boolean
-}
-
-export type PyFilter = {
-    name:string,
-    service_id:string,
-    blocked_packets:number,
-    edited_packets:number,
-    active:boolean
 }

@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
-import _path  # noqa: F401
-from helpers.colors import colors, puts, sep
-from helpers.firegexapi import FiregexAPI
-from time import sleep
-import csv
+"""Bulk throughput of one network layer, against how many patterns its filter holds."""
+
 import argparse
+import csv
 import json
 import secrets
 import subprocess
+from time import sleep
+
+import _path  # noqa: F401
+from helpers.colors import colors, puts, sep
+from helpers.firegexapi import FiregexAPI
 
 parser = argparse.ArgumentParser()
 parser.add_argument("--address", "-a", type=str , required=False, help='Address of firegex backend', default="http://127.0.0.1:4444/")
@@ -20,67 +23,12 @@ parser.add_argument("--output-file", "-o", type=str, required=False, help='Outpu
 parser.add_argument("--num-of-streams", "-s", type=int, required=False, help='Number of concurrent streams', default=1)
 parser.add_argument("--transport", "-t", type=str, required=False, choices=["proxy", "nfqueue"],
                     help='Which network layer to benchmark', default="nfqueue")
-
 args = parser.parse_args()
-sep()
-puts(f"Benchmarking the {args.transport} layer with {args.num_of_regexes} regexes will start on ", color=colors.cyan, end="")
-puts(f"{args.address}", color=colors.yellow)
 
-firegex = FiregexAPI(args.address)
 
-#Connect to Firegex
-if (firegex.login(args.password)):
-    puts("Sucessfully logged in ✔", color=colors.green)
-else:
-    puts("Benchmark Failed: Unknown response or wrong passowrd ✗", color=colors.red)
-    exit(1)
+class Failed(Exception):
+    pass
 
-def exit_test(code):
-    if service_id:
-        # `globals()`, because the failures above this point happen before the iperf3
-        # server exists, and a NameError here would replace the real reason with itself.
-        if globals().get("server"):
-            server.kill()
-        if(firegex.services_delete(service_id)):
-            puts("Sucessfully deleted service ✔", color=colors.green)
-        else:
-            puts("Test Failed: Coulnd't delete serivce ✗", color=colors.red)
-            exit_test(1)        
-    exit(code)
-
-#Create new Service
-
-srvs = firegex.services_list()
-for ele in srvs:
-    if ele['name'] == args.service_name:
-        firegex.services_delete(ele['service_id'])
-
-# `fail_open=False`, explicitly, and it is the single most important line in this file.
-# With it on, the nft rule carries `bypass` and the queue is configured
-# NFQA_CFG_F_FAIL_OPEN: when the queue fills — which under fifty iperf3 streams it does
-# constantly — the kernel accepts packets *without inspecting them*. The throughput then
-# measured is mostly traffic that was never filtered, which is a different question and
-# an order of magnitude higher. A benchmark of the filter has to make every packet go
-# through the filter.
-service_id = firegex.services_add(args.service_name, "127.0.0.1", args.port, args.transport,
-                                  fail_open=False)
-if service_id:
-    puts(f"Sucessfully created service {service_id} ✔", color=colors.green)
-else:
-    puts("Test Failed: Failed to create service ✗", color=colors.red)
-    exit(1)
-
-# One regex filter holds every pattern: they are compiled into a single hyperscan
-# database, which is exactly the property this benchmark measures. Adding a pattern
-# rebuilds that database rather than adding a second pass.
-if not firegex.services_add_filter(service_id, "regex", "patterns"):
-    puts("Benchmark Failed: Couldn't attach the regex filter ✗", color=colors.red)
-    exit_test(1)
-filter_id = firegex.services_filters(service_id)[0]["filter_id"]
-
-args.port = int(args.port)
-args.duration = int(args.duration)
-args.num_of_streams = int(args.num_of_streams)
 
 # iperf3 is driven as a **subprocess**, not through the `iperf3` python binding, and
 # that is not a style preference — the binding cannot run the shape this benchmark is
@@ -103,15 +51,17 @@ args.num_of_streams = int(args.num_of_streams)
 # The binary writes to a pipe somebody is draining, so none of that can happen, and it
 # is the same iperf3 an operator would run by hand. It also takes the fork/multiprocessing
 # workaround with it: there is no python object to keep alive in a child any more.
-def startServer():
+def start_server():
     return subprocess.Popen(
         ["iperf3", "--server", "--bind", "127.0.0.1", "--port", str(args.port)],
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )
 
-def getReading(port):
+
+def reading() -> float:
+    """MB/s, as the receiving end counted them."""
     out = subprocess.run(
-        ["iperf3", "--client", "127.0.0.1", "--port", str(port),
+        ["iperf3", "--client", "127.0.0.1", "--port", str(args.port),
          "--time", str(args.duration), "--parallel", str(args.num_of_streams),
          "--zerocopy", "--json"],
         capture_output=True, text=True,
@@ -119,71 +69,79 @@ def getReading(port):
     try:
         report = json.loads(out.stdout)
     except json.JSONDecodeError:
-        puts(f"Benchmark Failed: iperf3 said nothing usable ✗ {out.stderr.strip()[:200]}",
-             color=colors.red)
-        exit_test(1)
+        raise Failed(f"iperf3 said nothing usable: {out.stderr.strip()[:200]}")
     if "error" in report:
-        puts(f"Benchmark Failed: iperf3: {report['error']} ✗", color=colors.red)
-        exit_test(1)
+        raise Failed(f"iperf3: {report['error']}")
     return round(report["end"]["sum_received"]["bits_per_second"] / 8e+6, 3)
 
-server = startServer()
-sleep(1)
 
-custom_regex = [
-    '(?:[a-z0-9!#$%&\'*+/=?^_`{|}~-]+(?:\\.[a-z0-9!#$%&\'*+/=?^_`{|}~-]+)*|"(?:[\\x01-\\x08\\x0b\\x0c\\x0e-\\x1f\\x21\\x23-\\x5b\\x5d-\\x7f]|\\\\[\\x01-\\x09\\x0b\\x0c\\x0e-\\x7f])*")@(?:(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\\.)+[a-z0-9](?:[a-z0-9-]*[a-z0-9])?|\\[(?:(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\\.){3}(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?|[a-z0-9-]*[a-z0-9]:(?:[\\x01-\\x08\\x0b\\x0c\\x0e-\\x1f\\x21-\\x5a\\x53-\\x7f]|\\\\[\\x01-\\x09\\x0b\\x0c\\x0e-\\x7f])+)\\])'
-]
+def measure(firegex: FiregexAPI, service_id: str) -> list[float]:
+    """The throughput with no pattern, then with one more each time."""
+    # One regex filter holds every pattern: they are compiled into a single hyperscan
+    # database, which is exactly the property this benchmark measures. Adding a pattern
+    # rebuilds that database rather than adding a second pass.
+    if not firegex.services_add_filter(service_id, "regex", "patterns"):
+        raise Failed("could not attach the regex filter")
+    filter_id = firegex.services_filters(service_id)[0]["filter_id"]
 
-def gen_regex():
-    """
-    if len(custom_regex) == 0:
-        regex = secrets.token_hex(8)
-    else:
-        regex = custom_regex.pop()
-    """
-    return secrets.token_hex(20)
+    puts("Baseline without firegex: ", color=colors.blue, end="")
+    print(f"{reading()} MB/s")
+    if not firegex.services_start(service_id):
+        raise Failed("could not start the service")
+
+    results = []
+    for count in range(args.num_of_regexes + 1):
+        if count and not firegex.services_add_regex(
+                service_id, filter_id, secrets.token_hex(20), "B", case_sensitive=False):
+            raise Failed("could not add a pattern")
+        results.append(reading())
+        puts(f"With {count} pattern(s): ", color=colors.yellow, end="")
+        print(f"{results[-1]} MB/s")
+    return results
 
 
-#Get baseline reading 
-puts("Baseline without proxy: ", color=colors.blue, end='')
-print(f"{getReading(args.port)} MB/s")
+def main():
+    sep()
+    puts(f"Benchmarking the {args.transport} layer with {args.num_of_regexes} regexes on ", color=colors.cyan, end="")
+    puts(args.address, color=colors.yellow)
 
-#Start firewall
+    firegex = FiregexAPI(args.address)
+    if not firegex.login(args.password):
+        raise Failed("unknown response or wrong password")
+    for service in firegex.services_list():
+        if service["name"] == args.service_name:
+            firegex.services_delete(service["service_id"])
 
-if firegex.services_start(service_id):
-    puts(f"Sucessfully started service with id {service_id} ✔", color=colors.green)
-else:
-    puts("Benchmark Failed: Coulnd't start the service ✗", color=colors.red)
-    exit_test(1)
+    # `fail_open=False`, explicitly, and it is the single most important line in this file.
+    # With it on, the nft rule carries `bypass` and the queue is configured
+    # NFQA_CFG_F_FAIL_OPEN: when the queue fills — which under fifty iperf3 streams it does
+    # constantly — the kernel accepts packets *without inspecting them*. The throughput then
+    # measured is mostly traffic that was never filtered, which is a different question and
+    # an order of magnitude higher. A benchmark of the filter has to make every packet go
+    # through the filter.
+    service_id = firegex.services_add(args.service_name, "127.0.0.1", args.port, args.transport,
+                                      fail_open=False)
+    if not service_id:
+        raise Failed("could not create the service")
+    server = None
+    try:
+        server = start_server()
+        sleep(1)
+        results = measure(firegex, service_id)
+    finally:
+        if server:
+            server.kill()
+        if not firegex.services_delete(service_id):
+            puts("The benchmark service could not be deleted ✗", color=colors.red)
 
-#Get no regexs reading 
-results = []
-puts("Performance with no regexes: ", color=colors.yellow , end='')
-results.append(getReading(args.port))
-print(f"{results[0]} MB/s")
+    with open(args.output_file, "w", newline="") as f:
+        csv.writer(f).writerows(enumerate(results))
+    puts(f"Results written to {args.output_file} ✔", color=colors.green)
 
-#Add all the regexs
-for i in range(1,args.num_of_regexes+1):
-    regex = gen_regex()
-    if not firegex.services_add_regex(service_id, filter_id, regex, "B", case_sensitive=False):
-        puts("Benchmark Failed: Couldn't add the regex ✗", color=colors.red)
-        exit_test(1)
-    puts(f"Performance with {i} regex(s): ", color=colors.red, end='')
-    results.append(getReading(args.port))
-    print(f"{results[i]} MB/s")
 
-with open(args.output_file,'w') as f:
-    writer = csv.writer(f)
-    for i,result in enumerate(results):
-        writer.writerow([i,result])
-
-puts(f"Sucessfully written results to {args.output_file} ✔", color=colors.magenta)
-
-#Delete the Service 
-if firegex.services_delete(service_id):
-    puts(f"Sucessfully delete service with id {service_id} ✔", color=colors.green)
-else:
-    puts("Test Failed: Couldn't delete service ✗", color=colors.red)
-    exit(1)
-
-server.terminate()
+if __name__ == "__main__":
+    try:
+        main()
+    except Failed as why:
+        puts(f"Benchmark failed: {why} ✗", color=colors.red)
+        raise SystemExit(1)
