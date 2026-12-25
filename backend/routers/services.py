@@ -52,13 +52,16 @@ from utils.models import ResetRequest, StatusMessageModel
 
 from utils.sqlite import SQLite
 
-def _counters_written() -> None:
+async def _counters_written() -> None:
     """Every request sees the block counters as they are, and changes them from there.
 
     They are written once a second (`BLOCK_FLUSH` in the manager), not per block — so a
     read would otherwise be up to a second behind, and an edit that resets a pattern's
     counter would have the old pattern's last blocks written onto the new one after it.
     """
+    # Keep this async even without await. FastAPI runs sync dependencies in a worker
+    # thread, where this flush can race a service read on the same SQLite connection.
+    # If the read's BEGIN fails, its ROLLBACK can undo the flush.
     firewall.flush_blocks()
 
 

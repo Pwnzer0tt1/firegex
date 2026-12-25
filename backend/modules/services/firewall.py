@@ -332,7 +332,7 @@ class ServiceManager:
             if stripped.startswith("["):
                 # An engine line carries its own tag, and ends any traceback before it.
                 level = LEVEL.INFO
-                if "[warn]" in stripped:
+                if "[warn]" in stripped or "[warning]" in stripped:
                     level = LEVEL.WARN
                 elif "[error]" in stripped or "[fatal]" in stripped:
                     level = LEVEL.ERROR
