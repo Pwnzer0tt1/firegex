@@ -44,12 +44,10 @@ test = [
     # that matters most.
     "zstandard",
 ]
-# The tests' dependencies stay pure python, so a CI run that only tests does not build a
-# binding against a C library it will never call. `iperf3` is one: the library has to be
-# installed first (`apt-get install iperf3`, `dnf install iperf3`).
+# `benchmark.py` also runs the `iperf3` program, which comes from the system's package
+# manager and not from here.
 bench = [
     { include-group = "test" },
-    "iperf3",
     "matplotlib",
     "numpy",
 ]

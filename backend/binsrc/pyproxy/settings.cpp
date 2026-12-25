@@ -3,10 +3,9 @@
 
 #include <Python.h>
 #include <marshal.h>
-#include <vector>
 #include <memory>
 #include <atomic>
-#include <iostream>
+#include <stdexcept>
 #include "../utils.cpp"
 
 using namespace std;
@@ -14,99 +13,55 @@ using namespace std;
 namespace Firegex {
 namespace PyProxy {
 
-class PyCodeConfig;
-
-// Atomic for the reason `regex_config` is: the updater swaps it while the queue threads
-// copy it for every new stream.
-std::atomic<shared_ptr<PyCodeConfig>> config;
 UnixClientConnection control_socket;
 
-PyObject* unmarshal_code(string encoded_code){
-	if (encoded_code.empty()) return nullptr;
-	return PyMarshal_ReadObjectFromString(encoded_code.c_str(), encoded_code.size());
-}
+/*  Compiled code crosses into the queue threads marshalled, because each of them runs an
+    interpreter of its own and no object may be shared between two. */
+class MarshalledCode {
+	string dump;
 
-class PyCodeConfig{
-	private:
-		// Only the updater thread builds configurations, so this needs no lock.
-		static inline uint32_t glob_seq = 0;
 	public:
-		string encoded_code;
-		// Which configuration this is, so a queue thread can tell that the contexts it
-		// holds were built from code no longer in force. 0 is the empty one it starts on.
-		uint32_t version = 0;
+	MarshalledCode() = default;
 
-		PyCodeConfig(const string& pycode){
-			PyObject* compiled_code = Py_CompileStringExFlags(pycode.c_str(), "<pyfilter>", Py_file_input, NULL, 2);
-			if (compiled_code == nullptr){
-				std::cerr << "[fatal] [main] Failed to compile the code" << endl;
-				throw invalid_argument("Failed to compile the code");
-			}
+	// `run` also executes it once, for a module whose first run has to be seen to work.
+	explicit MarshalledCode(const string& source, bool run = false){
+		PyObject* code = Py_CompileStringExFlags(source.c_str(), "<pyfilter>", Py_file_input, NULL, 2);
+		if (code == nullptr) _failed("compile");
+		if (run){
 			PyObject* glob = PyDict_New();
-			PyObject* result = PyEval_EvalCode(compiled_code, glob, glob);
+			PyObject* result = PyEval_EvalCode(code, glob, glob);
 			Py_DECREF(glob);
-			if (PyErr_Occurred()){
-				PyErr_Print();
-				Py_DECREF(compiled_code);
-				std::cerr << "[fatal] [main] Failed to execute the code" << endl;
-				throw invalid_argument("Failed to execute the code, maybe an invalid filter code has been provided");
+			if (result == nullptr){
+				Py_DECREF(code);
+				_failed("execute");
 			}
-			Py_XDECREF(result);
-			PyObject* code_dump = PyMarshal_WriteObjectToString(compiled_code, 4);
-			Py_DECREF(compiled_code);
-			if (code_dump == nullptr){
-				if (PyErr_Occurred())
-					PyErr_Print();
-				std::cerr << "[fatal] [main] Failed to dump the code" << endl;
-				throw invalid_argument("Failed to dump the code");
-			}
-			if (!PyBytes_Check(code_dump)){
-				std::cerr << "[fatal] [main] Failed to dump the code" << endl;
-				Py_DECREF(code_dump);
-				throw invalid_argument("Failed to dump the code");
-			}
-			encoded_code = string(PyBytes_AsString(code_dump), PyBytes_Size(code_dump));
-			Py_DECREF(code_dump);
-			version = ++glob_seq;
+			Py_DECREF(result);
 		}
+		PyObject* bytes = PyMarshal_WriteObjectToString(code, Py_MARSHAL_VERSION);
+		Py_DECREF(code);
+		if (bytes == nullptr) _failed("dump");
+		dump.assign(PyBytes_AS_STRING(bytes), PyBytes_GET_SIZE(bytes));
+		Py_DECREF(bytes);
+	}
 
-		PyObject* compiled_code(){
-			return unmarshal_code(encoded_code);
-		}
+	// A new reference, or nullptr if there is no code.
+	PyObject* load() const {
+		return dump.empty() ? nullptr : PyMarshal_ReadObjectFromString(dump.data(), dump.size());
+	}
 
-		PyCodeConfig(){}
+	private:
+	[[noreturn]] static void _failed(const string& what){
+		PyErr_Print();
+		throw runtime_error("Failed to " + what + " the code");
+	}
 };
 
-void init_control_socket(){
-	char * socket_path = getenv("FIREGEX_NFPROXY_SOCK");
-	if (socket_path == nullptr) throw invalid_argument("FIREGEX_NFPROXY_SOCK not set");
-	if (strlen(socket_path) >= 108) throw invalid_argument("FIREGEX_NFPROXY_SOCK too long");
-	control_socket = UnixClientConnection(socket_path);
-}
+// What a queue thread runs on every packet, once the packet is in the module's globals.
+MarshalledCode handle_packet_code;
 
-string py_handle_packet_code;
-
-void init_handle_packet_code(){
-	PyObject* compiled_code = Py_CompileStringExFlags(
-		"firegex.pyfilters.internals.handle_packet(globals())\n", "<pyfilter>",
-	Py_file_input, NULL, 2);
-	PyObject* code_dump = PyMarshal_WriteObjectToString(compiled_code, 4);
-	Py_DECREF(compiled_code);
-	if (code_dump == nullptr){
-		if (PyErr_Occurred())
-			PyErr_Print();
-		std::cerr << "[fatal] [main] Failed to dump the code" << endl;
-		throw invalid_argument("Failed to dump the code");
-	}
-	if (!PyBytes_Check(code_dump)){
-		std::cerr << "[fatal] [main] Failed to dump the code" << endl;
-		Py_DECREF(code_dump);
-		throw invalid_argument("Failed to dump the code");
-	}
-	py_handle_packet_code = string(PyBytes_AsString(code_dump), PyBytes_Size(code_dump));
-	Py_DECREF(code_dump);
-}
+// The filter in force; null until the backend sends one. Atomic because the updater swaps
+// it while the queue threads copy it for every packet.
+std::atomic<shared_ptr<const MarshalledCode>> config;
 
 }}
 #endif // PROXY_TUNNEL_SETTINGS_CPP
-

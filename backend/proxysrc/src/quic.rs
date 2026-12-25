@@ -32,13 +32,11 @@ use std::time::Duration;
 use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
 use quinn::{Connection, Endpoint, Incoming, VarInt};
 
-use crate::capture::{Capture, Tap};
+use crate::capture::Capture;
+use crate::exchange::Carriage;
 use crate::quic_hello::{Hellos, SniffingSocket};
-use crate::filter::{
-    next_connection_id, ChainHandle, ChainSessions, ConnectionId, ConnectionMeta, Direction,
-    FilterChain, Verdict, L4,
-};
-use crate::proxy::{join_pumps, pump, spawn_pumps, Onward, ProxyStats, PumpOutcome, Slot};
+use crate::filter::{ChainHandle, ChainSessions, Direction, OpenConnection, Verdict, L4};
+use crate::proxy::{silence, within, Dial, Onward, ProxyStats, Pump};
 use crate::transparent::unmap;
 
 /// What the client is told when a rule refuses one of its streams.
@@ -55,6 +53,10 @@ const REFUSED_CODE: u32 = 0x1f3;
 /// connection *does* have a close to observe, so this is a backstop for a peer that
 /// vanished rather than the only thing that ends it.
 const IDLE: Duration = Duration::from_secs(60);
+
+/// How long a connection is kept once there is nothing left to carry on it, for what was
+/// last sent to be acknowledged: closing one throws away whatever has not been.
+pub(crate) const CLOSE_GRACE: Duration = Duration::from_secs(2);
 
 /// How much unread datagram traffic one connection may have waiting.
 ///
@@ -289,47 +291,19 @@ impl QuicRelay {
         }
 
         self.stats.accepted.fetch_add(1, Ordering::Relaxed);
-        let live = self.stats.live.fetch_add(1, Ordering::Relaxed) + 1;
-        let slot = Slot(Arc::clone(&self.stats));
-        let limit = self.cfg.max_connections;
-        let over = limit > 0 && live > limit as u64;
-        if over {
-            self.stats.over_limit.fetch_add(1, Ordering::Relaxed);
-            if !self.stats.warned_limit.swap(true, Ordering::Relaxed) {
-                crate::diag!(
-                    "[warn] [quic] {limit} concurrent connections reached; further \
-                     connections are being {} until it clears",
-                    if self.cfg.over_limit_forwards {
-                        "carried unfiltered"
-                    } else {
-                        "refused"
-                    },
-                );
-            }
-            if !self.cfg.over_limit_forwards {
-                // A refusal the client can read, rather than a silence it has to time
-                // out on: this connection reached a working service that chose not to
-                // carry it.
-                incoming.refuse();
-                drop(slot);
-                return;
-            }
-        } else if live * 2 <= limit as u64 {
-            self.stats.warned_limit.store(false, Ordering::Relaxed);
-        }
-
-        // Past the limit and told to carry it anyway: the streams are relayed against an
-        // empty chain. The traffic reaches the service and nothing claims to have looked
-        // at it, which is the operator's choice made literal. It is not free here the way
-        // it is on TCP — the connection is still terminated, decrypted and re-encrypted,
-        // because there is no such thing as forwarding a QUIC connection unopened.
-        let chain = if over {
-            ChainHandle::new(FilterChain::empty())
-        } else {
-            self.chain.clone()
+        let Some(place) =
+            self.stats
+                .admit(self.cfg.max_connections, self.cfg.over_limit_forwards, "quic")
+        else {
+            // A refusal the client can read, rather than a silence it has to time out on:
+            // this connection reached a working service that chose not to carry it.
+            incoming.refuse();
+            return;
         };
-
-        let _slot = slot;
+        // Carrying one past the limit unfiltered is not free here the way it is on TCP — it
+        // is still terminated, decrypted and re-encrypted, because there is no such thing as
+        // forwarding a QUIC connection unopened.
+        let chain = place.chain(&self.chain);
         if let Err(e) = self.serve_connection(incoming, client, chain).await {
             crate::diag_throttled!("[info] [quic] connections that ended with an error", 20, 10, "[info] [quic] connection from {client} ended: {e}");
         }
@@ -362,8 +336,14 @@ impl QuicRelay {
             protocol => (
                 None,
                 Behind::Http1(crate::h1up::H1Upstream {
-                    upstream: self.upstream,
-                    client,
+                    dial: Dial {
+                        upstream: self.upstream,
+                        client,
+                        spoof_source: self.cfg.spoof_source,
+                        timeout: self.cfg.connect_timeout,
+                        self_mark: self.cfg.self_mark,
+                        stats: Arc::clone(&self.stats),
+                    },
                     tls: match protocol {
                         Onward::Tls => Some(
                             crate::tls::client_config().map_err(io::Error::other)?,
@@ -372,10 +352,6 @@ impl QuicRelay {
                     },
                     // Known only once the client's handshake is done, below.
                     server_name: None,
-                    connect_timeout: self.cfg.connect_timeout,
-                    self_mark: self.cfg.self_mark,
-                    spoof: self.cfg.spoof_source,
-                    stats: Arc::clone(&self.stats),
                 }),
                 Some(b"h3".to_vec()),
             ),
@@ -387,38 +363,35 @@ impl QuicRelay {
             .answering_with(agreed.as_deref())
             .map_err(io::Error::other)?;
         let accepting = incoming.accept_with(answering).map_err(io::Error::other)?;
-        let peer = match tokio::time::timeout(self.cfg.connect_timeout, accepting).await {
-            Ok(Ok(connection)) => connection,
-            Ok(Err(e)) => {
+        let handshake = async { accepting.await.map_err(io::Error::other) };
+        let peer = match within(
+            self.cfg.connect_timeout,
+            "the client's QUIC handshake timed out",
+            handshake,
+        )
+        .await
+        {
+            Ok(connection) => connection,
+            Err(e) => {
                 // Nearly always the one mismatch this ordering can produce, so it is
                 // named rather than left as a handshake error the operator has to decode.
                 // Which end chose it differs: with QUIC behind it is the service's pick,
                 // and with HTTP/1.1 behind it is `h3`, which is what firegex itself is
                 // offering to speak on the service's behalf.
-                if let Some(protocol) = &agreed {
+                let chooser = match &behind {
+                    Behind::Quic(service) => {
+                        service.close(VarInt::from_u32(0), b"client handshake failed");
+                        self.upstream.to_string()
+                    }
+                    Behind::Http1(_) => "firegex, for a service that speaks HTTP/1.1".to_string(),
+                };
+                if let (Some(protocol), false) = (&agreed, e.kind() == io::ErrorKind::TimedOut) {
                     crate::diag_throttled!("[warn] [quic] clients that refused the protocol the service chose", 5, 30,
-                        "[warn] [quic] {client} would not take `{}`, which is what {} chose: {e}",
+                        "[warn] [quic] {client} would not take `{}`, which is what {chooser} chose: {e}",
                         String::from_utf8_lossy(protocol),
-                        match behind {
-                            Behind::Quic(_) => self.upstream.to_string(),
-                            Behind::Http1(_) => "firegex, for a service that speaks HTTP/1.1"
-                                .to_string(),
-                        },
                     );
                 }
-                if let Some(service) = behind.quic() {
-                    service.close(VarInt::from_u32(0), b"client handshake failed");
-                }
-                return Err(io::Error::other(e));
-            }
-            Err(_) => {
-                if let Some(service) = behind.quic() {
-                    service.close(VarInt::from_u32(0), b"client handshake timed out");
-                }
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "the client's QUIC handshake timed out",
-                ));
+                return Err(e);
             }
         };
 
@@ -476,19 +449,8 @@ impl QuicRelay {
         let endpoint = match self.endpoint_as(client) {
             Ok(endpoint) => endpoint,
             Err(e) => {
-                // Losing the client's address is bad; losing the connection is worse —
-                // the same trade the TCP dial makes, and just as loud about it.
                 self.stats
-                    .source_spoof_failures
-                    .fetch_add(1, Ordering::Relaxed);
-                if !self.stats.warned_spoof.swap(true, Ordering::Relaxed) {
-                    crate::diag!(
-                        "[warn] [quic] cannot reach {} as {}: {e}. Falling back to our own \
-                         address — the service will not see real client IPs.",
-                        self.upstream,
-                        client.ip()
-                    );
-                }
+                    .lost_the_client_address("quic", self.upstream, client, &e.to_string());
                 self.endpoint_plain()?
             }
         };
@@ -507,15 +469,12 @@ impl QuicRelay {
                 name,
             )
             .map_err(io::Error::other)?;
-        let connection = tokio::time::timeout(self.cfg.connect_timeout, connecting)
-            .await
-            .map_err(|_| {
-                io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    format!("{} did not complete a QUIC handshake", self.upstream),
-                )
-            })?
-            .map_err(io::Error::other)?;
+        let connection = within(
+            self.cfg.connect_timeout,
+            "the service did not complete a QUIC handshake",
+            async { connecting.await.map_err(io::Error::other) },
+        )
+        .await?;
         Ok((endpoint, connection))
     }
 
@@ -560,79 +519,63 @@ impl QuicRelay {
         // deadline asks is whether this peer has said anything at all, and a connection
         // that opens a hundred streams and speaks on none is exactly the shape it is
         // there to catch.
-        let spoken = Arc::new(AtomicBool::new(false));
-        let watchdog = self.cfg.first_byte_timeout.map(|deadline| {
-            let spoken = Arc::clone(&spoken);
-            let peer = peer.clone();
-            let service = service.quic().cloned();
-            let stats = Arc::clone(&self.stats);
-            tokio::spawn(async move {
-                tokio::select! {
-                    _ = tokio::time::sleep(deadline) => {
-                        if !spoken.load(Ordering::Relaxed) {
-                            stats.no_first_byte.fetch_add(1, Ordering::Relaxed);
-                            peer.close(VarInt::from_u32(0), b"nothing was ever said");
-                            if let Some(service) = &service {
-                                service.close(VarInt::from_u32(0), b"nothing was ever said");
-                            }
-                        }
-                    }
-                    // Closed rather than slept through, or a service taking short
-                    // connections would hold one sleeping task per connection for the
-                    // whole deadline.
-                    _ = peer.closed() => {}
-                }
-            })
-        });
-
         let carrier = Carrier {
             peer: peer.clone(),
             service,
-            client,
-            upstream: self.upstream,
-            capture: self.cfg.capture.clone(),
-            chain,
-            stats: Arc::clone(&self.stats),
-            spoken,
+            on: Carriage {
+                client,
+                upstream: self.upstream,
+                capture: self.cfg.capture.clone(),
+                chain,
+                stats: Arc::clone(&self.stats),
+            },
+            spoken: Arc::new(AtomicBool::new(false)),
         };
 
-        // HTTP/3 is carried by something that understands it, and everything else by
-        // something that does not have to. The difference is not an optimisation: h3
-        // puts a request's method, path and headers in a QPACK-compressed HEADERS frame,
-        // so a filter shown the raw stream would be shown a compression format. Ending
-        // the protocol here is what lets the chain be shown a request.
-        if agreed == Some(b"h3") {
-            crate::h3::carry(&carrier).await;
-        } else if carrier.service.quic().is_none() {
-            // Everything that is not HTTP/3 is opaque bytes on a stream, and opaque bytes
-            // have no HTTP/1.1 form to be sent in. Refused here, once, with a reason the
-            // client can read — rather than carried into a translation nobody could
-            // describe, or dropped silently.
-            crate::diag_throttled!("[warn] [quic] connections that agreed on something other than HTTP/3", 5, 30,
-                "[warn] [quic] {client}: this service is reached over HTTP/1.1, so only \
-                 HTTP/3 can be carried to it — the connection agreed on something else.",
-            );
-            peer.close(
-                VarInt::from_u32(REFUSED_CODE),
-                b"this endpoint carries HTTP/3 only",
-            );
-        } else {
-            // Together, because a connection carrying both must not have one wait for the
-            // other: each ends when the connection does.
-            tokio::join!(carrier.carry_streams(), carrier.carry_datagrams());
+        let carrying = async {
+            match &carrier.service {
+                // HTTP/3 is carried by something that understands it, and everything else
+                // by something that does not have to. The difference is not an
+                // optimisation: h3 puts a request's method, path and headers in a
+                // QPACK-compressed HEADERS frame, so a filter shown the raw stream would be
+                // shown a compression format. Ending the protocol here is what lets the
+                // chain be shown a request.
+                _ if agreed == Some(b"h3") => crate::h3::carry(&carrier).await,
+                // Together, because a connection carrying both must not have one wait for
+                // the other: each ends when the connection does.
+                Behind::Quic(service) => {
+                    tokio::join!(carrier.carry_streams(service), carrier.carry_datagrams(service));
+                }
+                // Everything that is not HTTP/3 is opaque bytes on a stream, and opaque
+                // bytes have no HTTP/1.1 form to be sent in. Refused here, once, with a
+                // reason the client can read — rather than carried into a translation
+                // nobody could describe, or dropped silently.
+                Behind::Http1(_) => {
+                    crate::diag_throttled!("[warn] [quic] connections that agreed on something other than HTTP/3", 5, 30,
+                        "[warn] [quic] {client}: this service is reached over HTTP/1.1, so only \
+                         HTTP/3 can be carried to it — the connection agreed on something else.",
+                    );
+                    peer.close(
+                        VarInt::from_u32(REFUSED_CODE),
+                        b"this endpoint carries HTTP/3 only",
+                    );
+                }
+            }
+        };
+        tokio::pin!(carrying);
+        tokio::select! {
+            _ = &mut carrying => return,
+            _ = silence(self.cfg.first_byte_timeout) => {
+                if !carrier.spoken.load(Ordering::Relaxed) {
+                    self.stats.no_first_byte.fetch_add(1, Ordering::Relaxed);
+                    carrier.close(0, b"nothing was ever said");
+                }
+            }
         }
-
-        if let Some(watchdog) = watchdog {
-            watchdog.abort();
-        }
+        carrying.await;
     }
 }
 
-/// What one established connection's streams are carried with.
-///
-/// Cloned per stream rather than shared behind a lock: everything in it is a handle
-/// already — two connection handles, the chain's watch receiver, two `Arc`s — so a clone
-/// is a few reference counts and the streams need nothing from each other.
 /// What is behind this connection, and therefore what its exchanges are forwarded to.
 ///
 /// It was always a QUIC connection: the engine dialled the service before accepting the
@@ -661,86 +604,20 @@ pub(crate) enum Behind {
     Http1(crate::h1up::H1Upstream),
 }
 
-impl Behind {
-    /// The upstream QUIC connection, where there is one.
-    pub(crate) fn quic(&self) -> Option<&Connection> {
-        match self {
-            Behind::Quic(connection) => Some(connection),
-            Behind::Http1(_) => None,
-        }
-    }
-}
-
+/// What one established connection's streams are carried with.
+///
+/// Cloned per stream rather than shared behind a lock: everything in it is a handle
+/// already, so a clone is a few reference counts and the streams need nothing from each
+/// other.
 #[derive(Clone)]
 pub(crate) struct Carrier {
     pub(crate) peer: Connection,
     pub(crate) service: Behind,
-    pub(crate) client: SocketAddr,
-    pub(crate) upstream: SocketAddr,
-    pub(crate) capture: Option<Arc<Capture>>,
-    pub(crate) chain: ChainHandle,
-    pub(crate) stats: Arc<ProxyStats>,
+    pub(crate) on: Carriage,
     pub(crate) spoken: Arc<AtomicBool>,
 }
 
-impl Carrier {
-    /// Relay whatever streams either end opens, as byte streams and nothing more.
-    async fn carry_streams(&self) {
-        let peer = self.peer.clone();
-        // Raw streams are opaque bytes, so the only thing they can be relayed to is
-        // another QUIC connection. A service that speaks HTTP/1.1 is refused before a
-        // client is ever accepted — there is no HTTP/1.1 form of "some bytes on a
-        // stream" — so this is unreachable rather than a case to handle.
-        let Some(service) = self.service.quic().cloned() else {
-            return;
-        };
-        let client = self.client;
-        loop {
-            tokio::select! {
-                // A stream the client opened. Both halves exist already, so the only
-                // thing that can block is opening its twin upstream — which is done in
-                // the task, or one stream waiting on the service's flow control would
-                // stop this loop accepting anybody else's.
-                opened = peer.accept_bi() => match opened {
-                    Ok((send, recv)) => self.spawn_bi(recv, send, Origin::Client),
-                    Err(e) => { service.close(VarInt::from_u32(0), b"the client is gone"); break log_end(client, "client", e); }
-                },
-                opened = peer.accept_uni() => match opened {
-                    Ok(recv) => self.spawn_uni(recv, Origin::Client),
-                    Err(e) => { service.close(VarInt::from_u32(0), b"the client is gone"); break log_end(client, "client", e); }
-                },
-                // And one the service opened. Rare outside HTTP/3's control streams, but
-                // a protocol nobody here has heard of may do it at any time.
-                opened = service.accept_bi() => match opened {
-                    Ok((send, recv)) => self.spawn_bi(recv, send, Origin::Service),
-                    Err(e) => { peer.close(VarInt::from_u32(0), b"the service is gone"); break log_end(client, "service", e); }
-                },
-                opened = service.accept_uni() => match opened {
-                    Ok(recv) => self.spawn_uni(recv, Origin::Service),
-                    Err(e) => { peer.close(VarInt::from_u32(0), b"the service is gone"); break log_end(client, "service", e); }
-                },
-            }
-        }
-    }
-}
-
-/// Close both ends because a rule refused something on one of them.
-fn refuse(peer: &Connection, service: &Connection) {
-    peer.close(VarInt::from_u32(REFUSED_CODE), b"blocked by firegex");
-    service.close(VarInt::from_u32(REFUSED_CODE), b"blocked by firegex");
-}
-
-fn log_end(client: SocketAddr, side: &str, e: quinn::ConnectionError) {
-    match e {
-        quinn::ConnectionError::ApplicationClosed(_)
-        | quinn::ConnectionError::LocallyClosed
-        | quinn::ConnectionError::ConnectionClosed(_) => {}
-        other => crate::diag_throttled!("[info] [quic] connections ended by one side", 20, 10, "[info] [quic] {client}: the {side} ended the connection: {other}"),
-    }
-}
-
-/// Which end opened a stream. Not the same question as which direction its bytes go:
-/// both ends can write to a bidirectional stream whoever opened it.
+/// Which end opened a stream, and so which one is still to be asked for its twin.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Origin {
     Client,
@@ -750,56 +627,116 @@ enum Origin {
 impl Carrier {
     /// End this connection because a rule said so.
     ///
-    /// Both ends, with the same reason, spelled once: a client reading why it was cut off
-    /// and a service reading why its peer went away are the same event, and the two
-    /// halves drifting apart is how a close comes to mean two things.
+    /// The connection and not the stream: killing one stream of many would leave the client
+    /// free to ask again on the next one, which is not what a block means anywhere else in
+    /// firegex.
     pub(crate) fn refuse(&self) {
-        match self.service.quic() {
-            Some(service) => refuse(&self.peer, service),
-            // An HTTP/1.1 service has no connection of its own to end: the socket under
-            // this exchange is dropped with it, which is what closing one means there.
-            None => self
-                .peer
-                .close(VarInt::from_u32(REFUSED_CODE), b"blocked by firegex"),
+        self.close(REFUSED_CODE, b"blocked by firegex");
+    }
+
+    /// Close both ends with the same reason: a client reading why it was cut off and a
+    /// service reading why its peer went away are the same event. An HTTP/1.1 service has
+    /// no connection of its own to end — the socket under each exchange is dropped with it.
+    fn close(&self, code: u32, reason: &[u8]) {
+        self.peer.close(VarInt::from_u32(code), reason);
+        if let Behind::Quic(service) = &self.service {
+            service.close(VarInt::from_u32(code), reason);
         }
     }
 
-    /// Tell the chain about a stream, in the words the rest of the engine uses.
-    ///
-    /// **One stream is one connection to a filter.** That is the honest mapping rather
-    /// than a convenience: a filter's state — for Python, a whole set of module globals —
-    /// follows a stream of bytes from its start to its end, which is what a QUIC stream
-    /// is and what a QUIC *connection* is not. On HTTP/3 it also lands where an operator
-    /// would expect, one request to a stream. The addresses are the connection's, because
-    /// they are the same for every stream on it.
-    pub(crate) fn open(&self) -> ConnectionId {
-        // Neither of the two answers that existed before this: a QUIC stream is a stream,
-        // so everything the library builds on one applies, and it rides on UDP, which is
-        // what the rules matched to get here.
-        self.open_as(L4::Quic)
+    /// Relay whatever streams either end opens, as byte streams and nothing more.
+    async fn carry_streams(&self, service: &Connection) {
+        let mut streams = tokio::task::JoinSet::new();
+        let (gone, why) = loop {
+            // A stream only the opener writes to has nothing to send back on. Which end
+            // opened it is most often the client; outside HTTP/3's control streams the
+            // service rarely does, but a protocol nobody here has heard of may at any time.
+            let (origin, opened) = tokio::select! {
+                s = self.peer.accept_bi() => (Origin::Client, s.map(|(send, recv)| (recv, Some(send)))),
+                s = self.peer.accept_uni() => (Origin::Client, s.map(|recv| (recv, None))),
+                s = service.accept_bi() => (Origin::Service, s.map(|(send, recv)| (recv, Some(send)))),
+                s = service.accept_uni() => (Origin::Service, s.map(|recv| (recv, None))),
+                Some(_) = streams.join_next() => continue,
+            };
+            match opened {
+                // In a task of its own from here: opening the twin can wait on the far
+                // end's flow control, and waiting must cost this stream and no other.
+                Ok((recv, send)) => {
+                    streams.spawn(self.clone().carry_stream(service.clone(), recv, send, origin));
+                }
+                Err(why) => break (origin, why),
+            }
+        };
+        let (side, other): (_, &[u8]) = match gone {
+            Origin::Client => ("client", b"the client is gone"),
+            Origin::Service => ("service", b"the service is gone"),
+        };
+        match why {
+            quinn::ConnectionError::ApplicationClosed(_)
+            | quinn::ConnectionError::LocallyClosed
+            | quinn::ConnectionError::ConnectionClosed(_) => {}
+            why => crate::diag_throttled!("[info] [quic] connections ended by one side", 20, 10, "[info] [quic] {}: the {side} ended the connection: {why}", self.on.client),
+        }
+        // What the end that is gone had already said is still on its way through here, and
+        // closing the other one throws away whatever it has not acknowledged — which a peer
+        // that sends its last message, sees it acknowledged and leaves would lose.
+        let _ = tokio::time::timeout(CLOSE_GRACE, async {
+            while streams.join_next().await.is_some() {}
+        })
+        .await;
+        self.close(0, other);
     }
 
-    /// Tell the chain about this connection's datagrams, which are one flow of their own.
-    ///
-    /// One for the connection and not one per datagram: a datagram carries no identity a
-    /// flow could be keyed on beyond the connection it arrived in, which is the same
-    /// answer the plain UDP relay reaches from the other direction, where the flow is the
-    /// client address. Both directions share it, as they do there.
-    fn open_datagrams(&self) -> ConnectionId {
-        self.open_as(L4::QuicDatagram)
-    }
+    /// One stream and its twin on the other side, inspected in whichever directions it has.
+    async fn carry_stream(
+        self,
+        service: Connection,
+        near_recv: quinn::RecvStream,
+        near_send: Option<quinn::SendStream>,
+        origin: Origin,
+    ) {
+        let connection = self.on.open(L4::Quic);
+        let far = match origin {
+            Origin::Client => &service,
+            Origin::Service => &self.peer,
+        };
+        let twin = match near_send {
+            Some(near_send) => far.open_bi().await.map(|(send, recv)| (send, Some((near_send, recv)))),
+            None => far.open_uni().await.map(|send| (send, None)),
+        };
+        let (far_send, back) = match twin {
+            Ok(twin) => twin,
+            Err(e) => {
+                crate::diag_throttled!("[info] [quic] streams that could not be carried", 20, 10, "[info] [quic] cannot carry a stream through: {e}");
+                return;
+            }
+        };
+        let far_send = Delivering::new(far_send);
 
-    fn open_as(&self, l4: L4) -> ConnectionId {
-        let connection = next_connection_id();
-        self.chain.current().connection_opened(
-            connection,
-            &ConnectionMeta {
-                client: self.client,
-                server: self.upstream,
-                l4,
-            },
-        );
-        connection
+        // The deadline is the connection's, and is being kept already.
+        let carrier = self.clone();
+        let pump = Pump::new(&self.on, connection.id(), self.on.tap(), Arc::clone(&self.spoken))
+            .refusing_with(move || carrier.refuse());
+        // Which end the bytes came *from* is what names the direction, whoever opened the
+        // stream: the service answering on a stream it opened itself is still the service
+        // talking.
+        match (back, origin) {
+            (Some((near_send, far_recv)), _) => {
+                let near = (near_recv, Delivering::new(near_send));
+                let far = (far_recv, far_send);
+                let (client, service) = match origin {
+                    Origin::Client => (near, far),
+                    Origin::Service => (far, near),
+                };
+                pump.both(client, service, None).await
+            }
+            (None, Origin::Client) => {
+                pump.one(near_recv, far_send, Direction::ClientToServer).await
+            }
+            (None, Origin::Service) => {
+                pump.one(near_recv, far_send, Direction::ServerToClient).await
+            }
+        }
     }
 
     /// This connection's datagrams, in both directions.
@@ -816,30 +753,22 @@ impl Carrier {
     /// apart is still found, which is the relay's rule again. What it loses is everything
     /// built on a stream, and that is [`L4::QuicDatagram`]'s doing rather than this
     /// function's.
-    async fn carry_datagrams(&self) {
-        // Nothing is opened for a connection that cannot carry them. A flow costs a
-        // filter its state — for Python, a whole set of module globals — and the flow is
-        // built on the first datagram rather than here, so a connection that negotiates
-        // the extension and never uses it costs nothing at all.
-        // Datagrams go from one QUIC connection to another and nowhere else: there is no
-        // HTTP/1.1 spelling of one, so a service reached that way carries none.
-        let Some(service) = self.service.quic().cloned() else {
-            return;
-        };
+    async fn carry_datagrams(&self, service: &Connection) {
         if self.peer.max_datagram_size().is_none() && service.max_datagram_size().is_none() {
             return;
         }
+        // One flow for the connection and not one per datagram: a datagram carries no
+        // identity a flow could be keyed on beyond the connection it arrived in, which is
+        // the answer the plain UDP relay reaches from the other direction, where the flow is
+        // the client address. Both directions share it, and it is opened by the first
+        // datagram rather than here, so a connection that negotiates the extension and never
+        // uses it costs a filter nothing.
         let flow = tokio::sync::OnceCell::new();
         let refused = AtomicBool::new(false);
         tokio::join!(
-            self.datagrams(&service, Direction::ClientToServer, &flow, &refused),
-            self.datagrams(&service, Direction::ServerToClient, &flow, &refused),
+            self.datagrams(service, Direction::ClientToServer, &flow, &refused),
+            self.datagrams(service, Direction::ServerToClient, &flow, &refused),
         );
-        // Released once, by whichever direction opened it: the two share one flow, and a
-        // filter told twice that a connection ended would be asked to forget it twice.
-        if let Some(&connection) = flow.get() {
-            self.chain.current().connection_closed(connection);
-        }
     }
 
     /// One direction of the datagram flow.
@@ -847,7 +776,7 @@ impl Carrier {
         &self,
         service: &Connection,
         direction: Direction,
-        flow: &tokio::sync::OnceCell<ConnectionId>,
+        flow: &tokio::sync::OnceCell<OpenConnection>,
         refused: &AtomicBool,
     ) {
         let (from, to) = match direction {
@@ -865,18 +794,19 @@ impl Carrier {
             };
             // A datagram is something said, exactly as a byte on a stream is.
             self.spoken.store(true, Ordering::Relaxed);
-            let connection = *flow.get_or_init(|| async { self.open_datagrams() }).await;
-            let sessions = sessions.get_or_insert_with(|| ChainSessions::new(connection));
+            let connection = flow.get_or_init(|| async { self.on.open(L4::QuicDatagram) }).await;
+            let sessions = sessions.get_or_insert_with(|| ChainSessions::new(connection.id()));
             // Re-read every time, so a ruleset pushed mid-flow takes effect without
             // anybody losing a connection.
             if let Verdict::Reject(_) = self
+                .on
                 .chain
                 .current()
                 .run(direction, &datagram, sessions)
                 .await
             {
                 if !refused.swap(true, Ordering::Relaxed) {
-                    self.stats.closed_by_filter.fetch_add(1, Ordering::Relaxed);
+                    self.on.stats.closed_by_filter.fetch_add(1, Ordering::Relaxed);
                 }
                 continue;
             }
@@ -886,128 +816,57 @@ impl Carrier {
                 // reason as the first and the thousandth would too.
                 if !complained {
                     complained = true;
-                    crate::diag_throttled!("[info] [quic] connections whose datagrams could not be carried", 20, 10, "[info] [quic] {}: cannot carry a datagram: {e}", self.client);
+                    crate::diag_throttled!("[info] [quic] connections whose datagrams could not be carried", 20, 10, "[info] [quic] {}: cannot carry a datagram: {e}", self.on.client);
                 }
             }
         }
     }
+}
 
-    /// A reconstruction of one stream, for whoever is watching the capture interface.
-    ///
-    /// Per stream and not per connection, because a stream is the thing that has a
-    /// beginning, an order and an end — everything a TCP conversation is made of. What it
-    /// does not have is a port of its own, so [`Tap::open_stream`] invents one; the
-    /// documentation says so wherever this interface is offered.
-    pub(crate) fn tap(&self) -> Option<Arc<Tap>> {
-        Tap::open_stream(self.capture.clone(), self.client, self.upstream)
+/// A stream that counts as shut down once everything on it has been acknowledged.
+///
+/// quinn's own shutdown only marks the end, and a connection closed on the strength of that
+/// takes whatever was still in flight with it.
+struct Delivering {
+    stream: quinn::SendStream,
+    delivered: Option<std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>>,
+}
+
+impl Delivering {
+    fn new(stream: quinn::SendStream) -> Self {
+        Self { stream, delivered: None }
+    }
+}
+
+impl tokio::io::AsyncWrite for Delivering {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<io::Result<usize>> {
+        tokio::io::AsyncWrite::poll_write(std::pin::Pin::new(&mut self.stream), cx, buf)
     }
 
-    /// A bidirectional stream: both directions, inspected independently.
-    fn spawn_bi(&self, near_recv: quinn::RecvStream, near_send: quinn::SendStream, origin: Origin) {
-        let connection = self.open();
-        let tap = self.tap();
-        let peer = self.peer.clone();
-        // As in `carry_streams`: opaque bytes have nowhere but another QUIC connection
-        // to go, so this arm cannot be reached with an HTTP/1.1 service behind.
-        let Some(service) = self.service.quic().cloned() else {
-            return;
-        };
-        let chain = self.chain.clone();
-        let stats = Arc::clone(&self.stats);
-        let spoken = Arc::clone(&self.spoken);
-        tokio::spawn(async move {
-            // Opened here rather than in the accept loop: the far end's flow control can
-            // make this wait, and waiting must cost this stream and no other.
-            let far = match origin {
-                Origin::Client => service.open_bi().await,
-                Origin::Service => peer.open_bi().await,
-            };
-            let (far_send, far_recv) = match far {
-                Ok(pair) => pair,
-                Err(e) => {
-                    crate::diag_throttled!("[info] [quic] streams that could not be carried", 20, 10, "[info] [quic] cannot carry a stream through: {e}");
-                    chain.current().connection_closed(connection);
-                    return;
-                }
-            };
-
-            // Which end the bytes came *from* is what names the direction, whoever opened
-            // the stream: the service answering on a stream it opened itself is still the
-            // service talking.
-            let (client_rd, client_wr, service_rd, service_wr) = match origin {
-                Origin::Client => (near_recv, near_send, far_recv, far_send),
-                Origin::Service => (far_recv, far_send, near_recv, near_send),
-            };
-
-            let (up, down) = spawn_pumps(
-                client_rd, client_wr, service_rd, service_wr, &chain, &stats, connection,
-                tap.clone(), spoken,
-                // The deadline is the connection's, and its watchdog is already running.
-                None,
-            );
-            if join_pumps(up, down).await {
-                // A refusal ends the connection, not the stream. Killing one stream of
-                // many would leave the client free to ask again on the next one, which is
-                // not what a block means anywhere else in firegex — and on HTTP/3 it is
-                // the same thing keep-alive does on HTTP/1.1, where a refused request
-                // takes the connection with it.
-                peer.close(VarInt::from_u32(REFUSED_CODE), b"blocked by firegex");
-                service.close(VarInt::from_u32(REFUSED_CODE), b"blocked by firegex");
-            }
-            if let Some(tap) = tap {
-                tap.closed();
-            }
-            chain.current().connection_closed(connection);
-        });
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        std::pin::Pin::new(&mut self.stream).poll_flush(cx)
     }
 
-    /// A unidirectional stream: one pump, and nothing coming back.
-    fn spawn_uni(&self, near_recv: quinn::RecvStream, origin: Origin) {
-        let connection = self.open();
-        let tap = self.tap();
-        let peer = self.peer.clone();
-        // As in `carry_streams`: opaque bytes have nowhere but another QUIC connection
-        // to go, so this arm cannot be reached with an HTTP/1.1 service behind.
-        let Some(service) = self.service.quic().cloned() else {
-            return;
-        };
-        let chain = self.chain.clone();
-        let stats = Arc::clone(&self.stats);
-        let spoken = Arc::clone(&self.spoken);
-        tokio::spawn(async move {
-            let far = match origin {
-                Origin::Client => service.open_uni().await,
-                Origin::Service => peer.open_uni().await,
-            };
-            let far_send = match far {
-                Ok(send) => send,
-                Err(e) => {
-                    crate::diag_throttled!("[info] [quic] streams that could not be carried", 20, 10, "[info] [quic] cannot carry a stream through: {e}");
-                    chain.current().connection_closed(connection);
-                    return;
-                }
-            };
-            let direction = match origin {
-                Origin::Client => Direction::ClientToServer,
-                Origin::Service => Direction::ServerToClient,
-            };
-            // Its own stop channel, which nothing else holds: there is no other direction
-            // of this stream to wind down, and the refusal below closes the connection
-            // that every other stream is riding on anyway.
-            let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
-            let outcome = pump(
-                near_recv, far_send, direction, chain.clone(), stats, connection, tap.clone(),
-                spoken, stop_tx, stop_rx,
-            )
-            .await;
-            if matches!(outcome, Ok(PumpOutcome::Rejected)) {
-                refuse(&peer, &service);
-            }
-            if let Some(tap) = tap {
-                tap.closed();
-            }
-            chain.current().connection_closed(connection);
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        let this = &mut *self;
+        let delivered = this.delivered.get_or_insert_with(|| {
+            let _ = this.stream.finish();
+            let stopped = this.stream.stopped();
+            Box::pin(async move {
+                let _ = stopped.await;
+            })
         });
+        delivered.as_mut().poll(cx).map(Ok)
     }
 }
 

@@ -3,17 +3,13 @@ import { persist, createJSONStorage } from 'zustand/middleware';
 
 type NavbarStore = {
   navOpened: boolean,
-  setOpenNav: (opened: boolean) => void,
   closeNav: () => void,
-  openNav: () => void,
   toggleNav: () => void,
 }
 
 export const useNavbarStore = create<NavbarStore>()((set) => ({
     navOpened: false,
-    setOpenNav: (opened: boolean) => set({ navOpened: opened }),
     closeNav: () => set({ navOpened: false }),
-    openNav: () => set({ navOpened: true }),
     toggleNav: () => set((state) => ({ navOpened: !state.navOpened })),
 }))
 
@@ -63,16 +59,6 @@ export const useSessionStore = create<SessionState>()(
   )
 );
 
-
-export const useSession = () => {
-  const { home_section, setHomeSection, getHomeSection } = useSessionStore();
-  
-  return {
-    home_section,
-    setHomeSection,
-    getHomeSection,
-  };
-};
 
 interface SystemState {
   version: string | null;

@@ -1,27 +1,17 @@
 import { ActionIcon, Badge, Box, Button, Card, Code, Collapse, Group, Space, Stack, Switch, Text, Tooltip } from '@mantine/core';
 import { CodeHighlight } from '@mantine/code-highlight';
-import { useQueryClient } from '@tanstack/react-query';
 import { useState } from 'react';
 import { BsPlusLg, BsTrashFill } from 'react-icons/bs';
-import { MdEdit } from 'react-icons/md';
 import { FaCode, FaRegClone } from 'react-icons/fa';
-import { MdDragIndicator, MdExpandLess, MdExpandMore } from 'react-icons/md';
+import { MdDragIndicator, MdEdit, MdExpandLess, MdExpandMore } from 'react-icons/md';
 import { VscRegex } from 'react-icons/vsc';
-import { errorNotify, okNotify } from '../../js/utils';
+import { decodePattern } from '../../js/utils';
 import YesNoModal from '../YesNoModal';
 import AddRegexModal from './AddRegexModal';
 import CodeEditorModal from './CodeEditorModal';
 import RegexDebugger from './RegexDebugger';
-import { Filter, filterCodeQuery, filterFunctionsQuery, filterRegexesQuery, FilterKind, modeLabel, Regex, serviceQueryKey, services } from './utils';
+import { Filter, filterCodeQuery, filterFunctionsQuery, filterRegexesQuery, FilterKind, modeLabel, Regex, services, useServiceAction } from './utils';
 import { LEVEL_COLOR } from '../Shell/ui';
-
-const decode = (b64: string) => {
-    try {
-        return new TextDecoder().decode(Uint8Array.from(atob(b64), c => c.charCodeAt(0)))
-    } catch {
-        return ""
-    }
-}
 
 /**
  * One link in the chain, with whatever it holds.
@@ -30,17 +20,14 @@ const decode = (b64: string) => {
  * is why they live inside a filter rather than each being one. A pyfilter holds a
  * Python module.
  */
-export default function FilterCard({ filter, serviceId, dragHandle, position, transport, proto }: {
+export default function FilterCard({ filter, serviceId, dragHandle, position, proto }: {
     filter: Filter,
     serviceId: string,
     dragHandle?: any,
     position: number,
-    /** The service's network layer, which decides whether rewriting is offered at all. */
-    transport?: string,
     /** The service's transport protocol, which decides what a filter is actually shown. */
     proto?: string,
 }) {
-    const queryClient = useQueryClient()
     const isRegex = filter.kind === FilterKind.REGEX
     const regexes = filterRegexesQuery(isRegex ? serviceId : "", isRegex ? filter.filter_id : "")
     const functions = filterFunctionsQuery(isRegex ? "" : serviceId, isRegex ? "" : filter.filter_id)
@@ -57,22 +44,8 @@ export default function FilterCard({ filter, serviceId, dragHandle, position, tr
     // shows a name and a counter — everything about the thing except what it does. It
     // still collapses, for a chain long enough that the page needs scrolling.
     const [showCode, setShowCode] = useState(true)
-    const [busy, setBusy] = useState(false)
+    const { busy, run } = useServiceAction()
     const code = filterCodeQuery(isRegex ? "" : serviceId, isRegex ? "" : filter.filter_id)
-
-    const refresh = () => queryClient.invalidateQueries({ queryKey: serviceQueryKey })
-
-    const run = async (what: () => Promise<string | undefined>, failure: string) => {
-        setBusy(true)
-        try {
-            const err = await what()
-            if (err) errorNotify(failure, err)
-            else refresh()
-        } catch (err) {
-            errorNotify(failure, `${err}`)
-        }
-        setBusy(false)
-    }
 
     return <>
         <Card withBorder radius="md" p="md" w="100%" bg="transparent"
@@ -172,7 +145,7 @@ export default function FilterCard({ filter, serviceId, dragHandle, position, tr
                     {regexes.data.map(rx => <Group key={rx.regex_id} justify="space-between" wrap="nowrap">
                         <Group gap="xs" wrap="nowrap" style={{ minWidth: 0 }}>
                             <Code style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                                {decode(rx.regex)}
+                                {decodePattern(rx.regex)}
                             </Code>
                             <Badge size="xs" variant="light" color="red">block</Badge>
                             <Badge size="xs" variant="outline" color="gray">{modeLabel(rx.mode)}</Badge>
@@ -233,7 +206,7 @@ export default function FilterCard({ filter, serviceId, dragHandle, position, tr
                 </Stack>
             </> : null}
 
-            {!isRegex && (functions.data?.length ?? 0) === 0 ? <>
+            {!isRegex && filter.n_functions === 0 ? <>
                 <Space h="sm" />
                 <Group gap="xs">
                     <Text size="xs" c="dimmed">
@@ -248,7 +221,7 @@ export default function FilterCard({ filter, serviceId, dragHandle, position, tr
             {!isRegex ? <Collapse expanded={showCode}>
                 <Space h="sm" />
                 <Box style={{ maxHeight: 320, overflow: 'auto', borderRadius: 8 }}>
-                    <CodeHighlight code={code.data ?? "# loading…"} language="python"
+                    <CodeHighlight code={code.data ?? (code.isError ? "# the code could not be loaded" : "# loading…")} language="python"
                         withCopyButton copyLabel="Copy the filter" />
                 </Box>
             </Collapse> : null}
@@ -263,15 +236,15 @@ export default function FilterCard({ filter, serviceId, dragHandle, position, tr
         </Card>
 
         <AddRegexModal opened={addOpen} onClose={() => setAddOpen(false)}
-            serviceId={serviceId} filterId={filter.filter_id} transport={transport} />
+            serviceId={serviceId} filterId={filter.filter_id} />
         <AddRegexModal opened={editOpen} onClose={() => setEditOpen(false)}
-            serviceId={serviceId} filterId={filter.filter_id} transport={transport}
+            serviceId={serviceId} filterId={filter.filter_id}
             edit={editing ?? undefined} />
         <CodeEditorModal opened={codeOpen} onClose={() => setCodeOpen(false)}
             serviceId={serviceId} filterId={filter.filter_id} filterName={filter.name} />
         <RegexDebugger opened={debugOpen} onClose={() => setDebugOpen(false)}
             initial={(regexes.data ?? []).map(rx => ({
-                expr: decode(rx.regex),
+                expr: decodePattern(rx.regex),
                 caseSensitive: rx.case_sensitive,
             }))} />
         <YesNoModal

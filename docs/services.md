@@ -51,8 +51,8 @@ The **⚙ button on an address** opens the options that apply to that service:
 | **Hand it to your proxy at** | your-own-proxy layer | Where your proxy listens for this address |
 
 Whatever you set appears as a tag under the address; click the tag to change it. Every
-option can be edited later from the pencil on the service page. Editing an address
-reroutes only that address, and if the edit is refused, nothing changes.
+option can be edited later in the service's **Settings**, where its addresses are. Editing
+an address reroutes only that address, and if the edit is refused, nothing changes.
 
 **An address is a way in.** To reach a cleartext service on `:80` over TLS on `:443` too,
 add a second address `:443` that points at `:80`. Don't add `443` as an option on the
@@ -76,8 +76,8 @@ certificate; only firegex holds one.
 
 ## Protocol
 
-One choice per service, asked in the form as *Is the traffic encrypted?* and then
-*which protocol?*:
+One choice per service. A lock in the form marks what is always decrypted, and so asks for
+a certificate:
 
 | | Pick it for | Filters are shown | Needs |
 |---|---|---|---|
@@ -386,9 +386,9 @@ Each service page has a live log showing:
 - engine health: a filter skipped after missing its deadline, a refused ruleset, a
   restart.
 
-Warnings and errors also pop up as a notification anywhere in the interface (one per
-service every 20 s), and the service row shows a badge for an hour. Clearing the log
-dismisses it. The log is bounded, so a flood of blocks can't take anything down.
+The latest warning or error of each service also shows for an hour at the bottom of every
+page and as a badge on the service row, and stays listed under the bell after that.
+Clearing the log dismisses it. The log is bounded, so a flood of blocks can't take anything down.
 
 ## Editing while it runs
 

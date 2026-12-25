@@ -251,6 +251,10 @@ def validate(rule: Rule) -> str | None:
     if not rule.pattern:
         return ("a pattern cannot be empty: an empty one matches every byte of every "
                 "connection, so the service would refuse all of its traffic")
+    if "\0" in rule.pattern:
+        # hyperscan reads up to it, and would answer about half the pattern. `\\x00` in the
+        # pattern matches the byte.
+        return "a pattern contains a null byte"
     try:
         Database([rule], HS_MODE_STREAM)
     except ValueError as e:

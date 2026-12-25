@@ -203,15 +203,6 @@ pub trait Filter: Send + Sync + 'static {
         None
     }
 
-    /// Connections currently known to this filter, and whether they have already had a
-    /// chunk inspected, so a replacement filter can be told their metadata without
-    /// treating them as freshly opened.
-    fn active_connections(
-        &self,
-    ) -> Option<std::collections::HashMap<ConnectionId, (ConnectionMeta, bool)>> {
-        None
-    }
-
     /// Tell a newly installed filter about a connection that was already open before
     /// this filter joined the chain.
     fn connection_carried_over(
@@ -665,7 +656,37 @@ pub struct ChainHandle {
     tx: Arc<tokio::sync::watch::Sender<Arc<FilterChain>>>,
 }
 
+/// A connection the filters have been told about, and are told the end of when this goes.
+///
+/// A guard rather than a call where the connection ends, because the ways out of carrying
+/// one are many — a refusal, a dial that fails, a task cancelled with its connection — and
+/// each of them that forgot left a filter keeping that connection's state for good: for
+/// Python, a whole set of module globals, freed by nothing else.
+pub struct OpenConnection {
+    chain: ChainHandle,
+    id: ConnectionId,
+}
+
+impl OpenConnection {
+    pub fn id(&self) -> ConnectionId {
+        self.id
+    }
+}
+
+impl Drop for OpenConnection {
+    fn drop(&mut self) {
+        self.chain.current().connection_closed(self.id);
+    }
+}
+
 impl ChainHandle {
+    /// Tell the filters a connection has started, before any of its bytes are judged.
+    pub fn open(&self, meta: &ConnectionMeta) -> OpenConnection {
+        let id = next_connection_id();
+        self.current().connection_opened(id, meta);
+        OpenConnection { chain: self.clone(), id }
+    }
+
     pub fn new(chain: FilterChain) -> Self {
         let (tx, rx) = tokio::sync::watch::channel(Arc::new(chain));
         Self {

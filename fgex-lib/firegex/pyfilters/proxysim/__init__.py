@@ -1,295 +1,123 @@
-import socket
+import asyncio
 import os
-from firegex.pyfilters.internals import get_filter_names
 import traceback
 from multiprocessing import Process
-from firegex.pyfilters import ACCEPT, DROP, REJECT
-from rich.markup import escape
+
 from rich import print
-import asyncio
-from watchfiles import awatch, Change
+from rich.markup import escape
+from watchfiles import awatch
+
+from firegex import simproxy
+from firegex.pyfilters import ACCEPT, DROP, REJECT
+from firegex.pyfilters.internals import FilterModule, handle_packet
+
+_LEVEL_COLOUR = {"INFO": "chartreuse4", "WARNING": "yellow", "ERROR": "red"}
 
 
-class LogLevels:
-    INFO = "INFO"
-    WARNING = "WARNING"
-    ERROR = "ERROR"
-    DEBUG = "DEBUG"
+def _log(module: str, message: str, level: str = "INFO"):
+    print(f"[{_LEVEL_COLOUR[level]} bold]\\[{level}][/][deep_pink4 bold]\\[pyfilters][/]"
+          f"[medium_orchid3 bold]\\[{escape(module)}][/] {message}")
 
-def load_level_str(level:str):
-    if level is None:
-        return ""
-    match level:
-        case LogLevels.INFO:
-            return "[chartreuse4 bold]\\[INFO][/]"
-        case LogLevels.WARNING:
-            return "[yellow bold]\\[WARNING][/]"
-        case LogLevels.ERROR:
-            return "[red bold]\\[ERROR][/]"
-        case LogLevels.DEBUG:
-            return "[blue bold]\\[DEBUG][/]"
-        case _:
-            return f"\\[[red bold]{escape(level)}[/]]"
 
-def log_print(module:str, *args, level:str = LogLevels.INFO, **kwargs):
-    return print(f"{load_level_str(level)}[deep_pink4 bold]\\[pyfilters][/][medium_orchid3 bold]\\[{escape(module)}][/]", *args, **kwargs)
+def _read_filter(path: str) -> FilterModule:
+    with open(path) as f:
+        return FilterModule(f.read(), path)
 
-async def _watch_filter_file(filter_file: str, reload_action):
-    abs_path = os.path.abspath(filter_file)
-    directory = os.path.dirname(abs_path)
-    # Immediately call the reload action on startup.
-    if reload_action is not None:
-        reload_action()
-    log_print("observer", f"Listening for changes on {escape(abs_path)}")
+
+def _judge(module: FilterModule, endpoints: dict, ipv6: bool) -> simproxy.Judge:
+    """What the filter file says about each chunk of one connection.
+
+    A filter that raises has the chunk forwarded and is asked about the next one, which is
+    what firegex does with it.
+    """
     try:
-        # Monitor the directory; set recursive=False since we only care about the specific file.
-        async for changes in awatch(directory, recursive=False):
-            # Process events and filter for our file.
-            for change in changes:
-                event, path = change
-                if os.path.abspath(path) == abs_path:
-                    # Optionally, you can check the event type:
-                    if event in {Change.modified, Change.deleted}:
-                        if reload_action is not None:
-                            reload_action()
-    except asyncio.CancelledError:
-        log_print("observer", "Watcher cancelled, stopping.")
-
-async def _forward_and_filter(filter_ctx: dict,
-                             reader: asyncio.StreamReader,
-                             writer: asyncio.StreamWriter,
-                             is_input: bool,
-                             is_ipv6: bool,
-                             is_tcp: bool,
-                             endpoints: dict,
-                             has_to_filter: bool = True):
-    """Asynchronously forward data from reader to writer applying filters."""
-    try:
-        has_to_drop = False
-        while True:
-            try:
-                data = await reader.read(4096)
-            except Exception:
-                break
-            if not data:
-                break
-            if has_to_drop:
-                continue
-            if has_to_filter:
-                filter_ctx["__firegex_packet_info"] = {
-                    "data": data,
-                    "is_input": is_input,
-                    "is_ipv6": is_ipv6,
-                    "is_tcp": is_tcp,
-                    # Real addresses, because this proxy knows them. There is no
-                    # invented header any more: a filter reads metadata and edits the
-                    # payload, which is the same contract it gets in production.
-                    "src_ip": endpoints["client_ip"] if is_input else endpoints["server_ip"],
-                    "src_port": endpoints["client_port"] if is_input else endpoints["server_port"],
-                    "dst_ip": endpoints["server_ip"] if is_input else endpoints["client_ip"],
-                    "dst_port": endpoints["server_port"] if is_input else endpoints["client_port"],
-                }
-                try:
-                    exec("firegex.pyfilters.internals.handle_packet(globals())", filter_ctx, filter_ctx)
-                except Exception as e:
-                    log_print("packet-handling",
-                              f"Error while executing filter: {escape(str(e))}, forwarding normally from now",
-                              level=LogLevels.ERROR)
-                    traceback.print_exc()
-                    # Stop filtering and forward the packet as is.
-                    has_to_filter = False
-                    writer.write(data)
-                    await writer.drain()
-                    continue
-                finally:
-                    filter_ctx.pop("__firegex_packet_info", None)
-
-                result = filter_ctx.pop("__firegex_pyfilter_result", None)
-                if result is None or not isinstance(result, dict):
-                    log_print("filter-parsing", "No result found", level=LogLevels.ERROR)
-                    has_to_filter = False
-                    writer.write(data)
-                    await writer.drain()
-                    continue
-
-                action = result.get("action")
-                if action is None or not isinstance(action, int):
-                    log_print("filter-parsing", "No action found", level=LogLevels.ERROR)
-                    has_to_filter = False
-                    writer.write(data)
-                    await writer.drain()
-                    continue
-
-                if action == ACCEPT.value:
-                    writer.write(data)
-                    await writer.drain()
-                    continue
-
-                filter_name = result.get("matched_by")
-                if filter_name is None or not isinstance(filter_name, str):
-                    log_print("filter-parsing", "No matched_by found", level=LogLevels.ERROR)
-                    has_to_filter = False
-                    writer.write(data)
-                    await writer.drain()
-                    continue
-
-                if action == DROP.value:
-                    log_print("drop-action", f"Dropping connection caused by {escape(filter_name)} pyfilter")
-                    has_to_drop = True
-                    continue
-
-                if action == REJECT.value:
-                    log_print("reject-action", f"Rejecting connection caused by {escape(filter_name)} pyfilter")
-                    writer.close()
-                    await writer.wait_closed()
-                    return
-
-                else:
-                    log_print("filter-parsing", f"Invalid action {action} found", level=LogLevels.ERROR)
-                    has_to_filter = False
-                    writer.write(data)
-                    await writer.drain()
-                    continue
-            else:
-                writer.write(data)
-                await writer.drain()
-    except Exception as exc:
-        log_print("forward_and_filter", f"Exception occurred: {escape(str(exc))}", level=LogLevels.ERROR)
-    finally:
-        writer.close()
-        try:
-            await writer.wait_closed()
-        except Exception:
-            pass
-
-async def _handle_connection(
-    reader: asyncio.StreamReader, writer: asyncio.StreamWriter, filter_code: str,
-    target_ip: str, target_port: int, ipv6: bool):
-    """Handle a new incoming connection and create a remote connection."""
-    addr = writer.get_extra_info('peername')
-    log_print("listener", f"Accepted connection from {escape(addr[0])}:{addr[1]}")
-    endpoints = {
-        "client_ip": addr[0], "client_port": addr[1],
-        "server_ip": target_ip, "server_port": target_port,
-    }
-    try:
-        remote_reader, remote_writer = await asyncio.open_connection(
-            target_ip, target_port,
-            family=socket.AF_INET6 if ipv6 else socket.AF_INET)
+        context = module.connection()
     except Exception as e:
-        log_print("listener",
-                  f"Could not connect to remote {escape(target_ip)}:{target_port}: {escape(str(e))}",
-                  level=LogLevels.ERROR)
-        writer.close()
-        await writer.wait_closed()
-        return
-
-    try:
-        filter_ctx = {}
-        exec(filter_code, filter_ctx, filter_ctx)
-    except Exception as e:
-        log_print("listener",
-                  f"Error while compiling filter context: {escape(str(e))}, forwarding normally",
-                  level=LogLevels.ERROR)
+        _log("filter", f"The file did not load for this connection: {escape(str(e))}, "
+                       f"forwarding it unfiltered", "ERROR")
         traceback.print_exc()
-        filter_ctx = {}
-    # Create asynchronous tasks for bidirectional forwarding.
-    task1 = asyncio.create_task(_forward_and_filter(filter_ctx, reader, remote_writer, True, ipv6, True, endpoints, True))
-    task2 = asyncio.create_task(_forward_and_filter(filter_ctx, remote_reader, writer, False, ipv6, True, endpoints, True))
-    try:
-        await asyncio.gather(task1, task2)
-    except (KeyboardInterrupt, asyncio.CancelledError):
-        task1.cancel()
-        task2.cancel()
-        await asyncio.gather(task1, task2)
-    finally:
-        remote_writer.close()
-        await remote_writer.wait_closed()
+        return lambda _data, _is_input: simproxy.FORWARD
 
-async def _execute_proxy(
-    filter_code: str,
-    target_ip: str, target_port: int,
-    local_ip: str = "127.0.0.1", local_port: int = 7474,
-    ipv6: bool = False
-):
-    """Start the asyncio-based TCP proxy server."""
-    addr_family = socket.AF_INET6 if ipv6 else socket.AF_INET
-    server = await asyncio.start_server(
-        lambda r, w: _handle_connection(r, w, filter_code, target_ip, target_port, ipv6),
-        local_ip, local_port, family=addr_family)
-    log_print("listener", f"TCP proxy listening on {escape(local_ip)}:{local_port} and forwarding to -> {escape(target_ip)}:{target_port}")
-    async with server:
-        await server.serve_forever()
-
-
-def _proxy_asyncio_runner(filter_code: str, target_ip: str, target_port: int, local_ip: str, local_port: int, ipv6: bool):
-    try:
-        return asyncio.run(_execute_proxy(filter_code, target_ip, target_port, local_ip, local_port, ipv6))
-    except KeyboardInterrupt:
-        log_print("listener", "Proxy server stopped", level=LogLevels.WARNING)
-
-def _build_filter(filepath:str):
-    if os.path.isfile(filepath) is False:
-        raise Exception(f"Filter file {filepath} not found")
-    
-    with open(filepath, "r") as f:
-        filter_code = f.read()  
-    
-    # No protocol is named here, or anywhere else: the file shows which one it speaks by
-    # what its filters ask for. Naming it in a second place is how a file and its
-    # declaration drift apart, and the drift shows up as a filter that never runs.
-    filters = get_filter_names(filter_code)
-    filter_code += (
-        "\n\n__firegex_pyfilter_enabled = [" + ", ".join([repr(f) for f in filters]) + "]\n"
-        "import firegex.pyfilters.internals\n" 
-        "firegex.pyfilters.internals.compile(globals())\n"
-    )
-    
-    filter_glob = {}
-    exec(filter_code, filter_glob, filter_glob) # test compilation of filters
-    return filter_code
-    
-
-def run_proxy_simulation(filter_file:str, target_ip:str, target_port:int, local_ip:str = None, local_port:int = 7474, ipv6:bool = False):
-    
-    if local_ip is None:
-        if ipv6:
-            local_ip = "::1"
-        else:
-            local_ip = "127.0.0.1"
-    
-    if os.path.isfile(filter_file) is False:
-        raise Exception(f"\\[pyfilters]\\[init] Filter file {filter_file} not found")
-    else:
-        filter_file = os.path.abspath(filter_file)
-    
-    proxy_process:Process|None = None
-    
-    def reload_proxy_proc():
-        nonlocal proxy_process
-        if proxy_process is not None:
-            log_print("RELOADING", "Proxy reload triggered", level=LogLevels.WARNING)
-            proxy_process.kill()
-            proxy_process.join()
-            proxy_process = None
-        
-        compiled_filter = None
+    def judge(data: bytes, is_input: bool) -> str:
+        src, dst = ("client", "server") if is_input else ("server", "client")
+        context["__firegex_packet_info"] = {
+            "data": data, "is_input": is_input, "is_ipv6": ipv6, "is_tcp": True,
+            "src_ip": endpoints[f"{src}_ip"], "src_port": endpoints[f"{src}_port"],
+            "dst_ip": endpoints[f"{dst}_ip"], "dst_port": endpoints[f"{dst}_port"],
+        }
         try:
-            compiled_filter = _build_filter(filter_file)
-        except Exception:
-            log_print("reloader", f"Failed to build filter {escape(filter_file)}!", level=LogLevels.ERROR)
+            handle_packet(context)
+        except Exception as e:
+            _log("filter", f"The filter raised: {escape(str(e))}, forwarding this chunk "
+                           f"unfiltered", "ERROR")
             traceback.print_exc()
-        if compiled_filter is not None:
-            proxy_process = Process(target=_proxy_asyncio_runner, args=(compiled_filter, target_ip, target_port, local_ip, local_port, ipv6))
-            proxy_process.start()
-        
+            return simproxy.FORWARD
+
+        result = context.pop("__firegex_pyfilter_result")
+        if result["action"] == ACCEPT.value:
+            return simproxy.FORWARD
+        name = escape(str(result["matched_by"]))
+        if result["action"] == DROP.value:
+            _log("drop", f"Dropping what follows, because of {name}")
+            return simproxy.SWALLOW
+        assert result["action"] == REJECT.value, result
+        _log("reject", f"Rejecting the connection, because of {name}")
+        return simproxy.REFUSE
+
+    return judge
+
+
+def _run_proxy(filter_file: str, target_ip: str, target_port: int, local_ip: str,
+               local_port: int, ipv6: bool):
+    module = _read_filter(filter_file)
     try:
-        asyncio.run(_watch_filter_file(filter_file, reload_proxy_proc))
+        asyncio.run(simproxy.serve(
+            target_ip, target_port, local_ip, local_port, ipv6,
+            lambda endpoints: _judge(module, endpoints, ipv6), _log))
+    except KeyboardInterrupt:
+        _log("listener", "Proxy server stopped", "WARNING")
+
+
+async def _on_every_change(path: str, reload):
+    """Call `reload` now and whenever `path` changes, however its editor saves it: some
+    write the file in place, and some put a new one where it was."""
+    reload()
+    _log("observer", f"Listening for changes on {escape(path)}")
+    async for changes in awatch(os.path.dirname(path), recursive=False):
+        if any(os.path.realpath(changed) == path for _event, changed in changes):
+            reload()
+
+
+def run_proxy_simulation(filter_file: str, target_ip: str, target_port: int,
+                         local_ip: str, local_port: int, ipv6: bool = False):
+    filter_file = os.path.realpath(filter_file)
+    proxy: Process | None = None
+
+    def stop():
+        nonlocal proxy
+        if proxy is not None:
+            proxy.kill()
+            proxy.join()
+            proxy = None
+
+    def reload():
+        nonlocal proxy
+        if proxy is not None:
+            _log("reloader", "Proxy reload triggered", "WARNING")
+        stop()
+        try:
+            _read_filter(filter_file)
+        except Exception:
+            _log("reloader", f"Failed to build filter {escape(filter_file)}!", "ERROR")
+            traceback.print_exc()
+            return
+        proxy = Process(target=_run_proxy, args=(
+            filter_file, target_ip, target_port, local_ip, local_port, ipv6))
+        proxy.start()
+
+    try:
+        asyncio.run(_on_every_change(filter_file, reload))
     except KeyboardInterrupt:
         pass
     finally:
-        if proxy_process is not None:
-            proxy_process.kill()
-            proxy_process.join()
-
-
+        stop()

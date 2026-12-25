@@ -83,14 +83,12 @@ for _ in range(8):
 
 
 def one_connection(_=None) -> bool:
-    sock = socket.create_connection((ADDR, args.port), timeout=5)
     try:
-        sock.sendall(REQUEST)
-        return len(sock.recv(128)) > 0
+        with socket.create_connection((ADDR, args.port), timeout=5) as sock:
+            sock.sendall(REQUEST)
+            return len(sock.recv(128)) > 0
     except OSError:
         return False
-    finally:
-        sock.close()
 
 
 def rate() -> float:
@@ -101,10 +99,6 @@ def rate() -> float:
         for ok in pool.map(one_connection, range(args.connections)):
             done += 1 if ok else 0
     return done / (time.monotonic() - started)
-
-
-def measure() -> float:
-    return statistics.median(rate() for _ in range(args.passes))
 
 
 firegex = FiregexAPI(args.address)
@@ -161,9 +155,9 @@ for transport in ("proxy", "nfqueue"):
          f"{min(samples[transport]):.0f}–{max(samples[transport]):.0f} across passes",
          color=colors.yellow)
 
-low, high = samples["proxy"], samples["nfqueue"]
-overlap = min(low) <= max(high) and min(high) <= max(low)
-ratio = statistics.median(low) / statistics.median(high)
+proxy, nfqueue = samples["proxy"], samples["nfqueue"]
+overlap = min(proxy) <= max(nfqueue) and min(nfqueue) <= max(proxy)
+ratio = statistics.median(proxy) / statistics.median(nfqueue)
 if overlap:
     puts(f"The two layers overlap across passes ({ratio:.2f}× on the medians): this "
          f"benchmark does not separate them.", color=colors.green, is_bold=True)

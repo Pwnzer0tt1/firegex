@@ -32,7 +32,7 @@
 //! connection's metadata — the addresses and ports a filter is allowed to read — once,
 //! rather than repeating it on every chunk.
 
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::os::fd::AsRawFd;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -168,27 +168,6 @@ impl PyWorkerRule {
         }
     }
 
-    /// Seed this rule with the connections already open on the previous ruleset.
-    pub fn with_active_connections(
-        self,
-        connections: std::collections::HashMap<ConnectionId, (ConnectionMeta, bool)>,
-    ) -> Self {
-        if !connections.is_empty() {
-            if let Ok(mut pending) = self.pending.lock() {
-                for (&conn, &(ref meta, started)) in &connections {
-                    let frame = build_open_frame(conn, meta, started);
-                    if pending.len() + frame.len() <= MAX_PENDING {
-                        pending.extend_from_slice(&frame);
-                    }
-                }
-            }
-            if let Ok(mut active) = self.active.lock() {
-                *active = connections;
-            }
-        }
-        self
-    }
-
     /// What this rule would be built from, as one string: the id, the command, which
     /// functions are on, the deadline and the code itself. The same string means a new
     /// worker would run exactly what this one runs, so it is kept instead — with the
@@ -249,6 +228,7 @@ impl PyWorkerRule {
         // Wait for it to say it loaded. A file that raises on import never gets here.
         let deadline_at = Instant::now() + STARTUP_GRACE;
         let ready = (|| -> Result<(), String> {
+            never_block_writing(child.stdin.as_ref().ok_or("worker has no stdin")?)?;
             let stdout = child.stdout.as_mut().ok_or("worker has no stdout")?;
             let mut header = [0u8; 4];
             read_before(stdout, &mut header, deadline_at)?;
@@ -312,6 +292,37 @@ impl PyWorkerRule {
             let _ = child.wait();
             self.stats.restarts.fetch_add(1, Ordering::Relaxed);
             crate::diag!("[warn] [pyworker] '{}' killed: {why}", self.id);
+        }
+    }
+
+    /// Tell the worker who a connection is between, and whether chunks of it have already
+    /// gone past.
+    fn announce(&self, connection: ConnectionId, meta: &ConnectionMeta, started: bool) {
+        let Ok(mut active) = self.active.lock() else { return };
+        match active.get_mut(&connection) {
+            // Already announced, but perhaps as fresh: this filter's predecessor may have
+            // sat out the chunks the chain carried meanwhile. Say it again, late, or the
+            // new code would judge the stream from its middle.
+            Some((_, known)) if started && !*known => *known = true,
+            Some(_) => return,
+            None => {
+                if active.len() >= MAX_ACTIVE_CONNECTIONS {
+                    active.clear();
+                }
+                active.insert(connection, (*meta, started));
+            }
+        }
+        self.queue(&build_open_frame(connection, meta, started));
+    }
+
+    /// Leave a frame for the next exchange to write. Called with `active` held, which is
+    /// what keeps the frames in the order the connections were opened and closed in.
+    fn queue(&self, frame: &[u8]) {
+        if let Ok(mut pending) = self.pending.lock() {
+            if pending.len() + frame.len() > MAX_PENDING {
+                pending.clear();
+            }
+            pending.extend_from_slice(frame);
         }
     }
 
@@ -401,39 +412,16 @@ impl Filter for PyWorkerRule {
         &self.id
     }
     fn connection_opened(&self, connection: ConnectionId, meta: &ConnectionMeta) {
-        let frame = build_open_frame(connection, meta, false);
-        if let Ok(mut active) = self.active.lock() {
-            if active.len() >= MAX_ACTIVE_CONNECTIONS && !active.contains_key(&connection) {
-                active.clear();
-            }
-            active.insert(connection, (*meta, false));
-            if let Ok(mut pending) = self.pending.lock() {
-                if pending.len() + frame.len() > MAX_PENDING {
-                    pending.clear();
-                }
-                pending.extend_from_slice(&frame);
-            }
-        }
+        self.announce(connection, meta, false);
     }
     fn connection_closed(&self, connection: ConnectionId) {
         // Best effort, and deliberately not on the datapath's critical path: the
         // connection is already over, so nothing is waiting on this. A worker that
         // has died in the meantime simply has no state left to free.
-        let frame = build_frame(connection, KIND_CLOSE, &[]);
         if let Ok(mut active) = self.active.lock() {
             active.remove(&connection);
-            if let Ok(mut pending) = self.pending.lock() {
-                if pending.len() + frame.len() > MAX_PENDING {
-                    pending.clear();
-                }
-                pending.extend_from_slice(&frame);
-            }
+            self.queue(&build_frame(connection, KIND_CLOSE, &[]));
         }
-    }
-    fn active_connections(
-        &self,
-    ) -> Option<std::collections::HashMap<ConnectionId, (ConnectionMeta, bool)>> {
-        self.active.lock().ok().map(|active| active.clone())
     }
     fn connection_carried_over(
         &self,
@@ -441,35 +429,7 @@ impl Filter for PyWorkerRule {
         meta: &ConnectionMeta,
         started: bool,
     ) {
-        if let Ok(mut active) = self.active.lock() {
-            if let Some(entry) = active.get_mut(&connection) {
-                // Already announced, but perhaps as fresh: this filter's predecessor
-                // may have sat out the chunks the chain carried meanwhile. Say it again,
-                // late, or the new code would judge the stream from its middle.
-                if started && !entry.1 {
-                    entry.1 = true;
-                    if let Ok(mut pending) = self.pending.lock() {
-                        let frame = build_open_frame(connection, meta, true);
-                        if pending.len() + frame.len() > MAX_PENDING {
-                            pending.clear();
-                        }
-                        pending.extend_from_slice(&frame);
-                    }
-                }
-                return;
-            }
-            if active.len() >= MAX_ACTIVE_CONNECTIONS {
-                active.clear();
-            }
-            active.insert(connection, (*meta, started));
-            if let Ok(mut pending) = self.pending.lock() {
-                let frame = build_open_frame(connection, meta, started);
-                if pending.len() + frame.len() > MAX_PENDING {
-                    pending.clear();
-                }
-                pending.extend_from_slice(&frame);
-            }
-        }
+        self.announce(connection, meta, started);
     }
     fn prepare(&self) -> Result<(), String> {
         self.warm_up()
@@ -518,8 +478,28 @@ fn wait_ready(fd: i32, writable: bool, deadline_at: Instant) -> Result<(), Strin
     }
 }
 
+/// Have writes to the worker return what fitted instead of waiting for room.
+///
+/// A pipe is ready to be written once it has room for *some* of it, and a blocking write of
+/// more than that then waits for the rest with no deadline at all: one chunk larger than the
+/// pipe, to a worker that had stopped reading, held this thread and the worker's lock for
+/// good — and every later exchange behind them, timing out one after the other.
+fn never_block_writing(pipe: &impl AsRawFd) -> Result<(), String> {
+    let fd = pipe.as_raw_fd();
+    // SAFETY: `fd` is open for as long as `pipe` is borrowed, and neither call touches memory.
+    let set = unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFL);
+        flags >= 0 && libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) >= 0
+    };
+    if set {
+        Ok(())
+    } else {
+        Err(format!("cannot set up the worker's pipe: {}", std::io::Error::last_os_error()))
+    }
+}
+
 /// Write it all, giving up when the deadline passes rather than blocking forever on
-/// a worker that has stopped reading.
+/// a worker that has stopped reading. The pipe is a non-blocking one, see above.
 fn write_before<W: Write + AsRawFd>(
     out: &mut W,
     mut buf: &[u8],
@@ -530,7 +510,7 @@ fn write_before<W: Write + AsRawFd>(
         match out.write(buf) {
             Ok(0) => return Err("worker closed its input".to_string()),
             Ok(n) => buf = &buf[n..],
-            Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(ref e) if matches!(e.kind(), ErrorKind::Interrupted | ErrorKind::WouldBlock) => {}
             Err(e) => return Err(format!("cannot write to the worker: {e}")),
         }
     }
@@ -549,7 +529,7 @@ fn read_before<R: Read + AsRawFd>(
         match input.read(&mut buf[filled..]) {
             Ok(0) => return Err("worker exited".to_string()),
             Ok(n) => filled += n,
-            Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(ref e) if e.kind() == ErrorKind::Interrupted => {}
             Err(e) => return Err(format!("cannot read from the worker: {e}")),
         }
     }

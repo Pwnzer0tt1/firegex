@@ -35,8 +35,18 @@ rule of ours matched it, to the container runtime's rules as it always was.
 """
 
 from modules.firewall.models import FirewallSettings, Action, Rule, Protocol, Mode, Table
-from utils import nftables_int_to_json, ip_family, NFTableManager, is_ip_parse
-import copy
+from utils import (NFTableManager, ip_family, is_ip_parse, nft_field, nft_match, nft_meta,
+                   nftables_int_to_json)
+
+FAMILIES = ("ip", "ip6")
+ACCEPT = {"accept": None}
+DROP = {"drop": None}
+
+
+def _rule(family: str, table: str, chain: str, *expr: dict) -> dict:
+    return {"add": {"rule": {"family": family, "table": table, "chain": chain,
+                             "expr": list(expr)}}}
+
 
 #: The bridges a container runtime forwards through: Docker's default one and its user
 #: networks (`br-<id>`), and podman's. Traffic arriving from one of them is a container
@@ -65,24 +75,22 @@ class FiregexTables(NFTableManager):
     #: priority are the same ones the rules used to be evaluated at, so what reaches a
     #: rule is unchanged; only the table around it is firegex's.
     base_chains = [
-        # (table, chain, hook, priority, follows the configured policy)
-        ("filter", "fgex_input", "input", 0, True, rules_chain_in),
-        ("filter", "fgex_forward", "forward", 0, True, rules_chain_fwd),
-        ("filter", "fgex_output", "output", 0, False, rules_chain_out),
-        ("mangle", "fgex_prerouting", "prerouting", -150, False, rules_chain_in),
-        ("mangle", "fgex_postrouting", "postrouting", -150, False, rules_chain_out),
+        # (table, chain, hook, priority, follows the configured policy, rules chain)
+        (filter_table, "fgex_input", "input", 0, True, rules_chain_in),
+        (filter_table, "fgex_forward", "forward", 0, True, rules_chain_fwd),
+        (filter_table, "fgex_output", "output", 0, False, rules_chain_out),
+        (mangle_table, "fgex_prerouting", "prerouting", -150, False, rules_chain_in),
+        (mangle_table, "fgex_postrouting", "postrouting", -150, False, rules_chain_out),
     ]
 
     #: The rules chains, and which table each lives in. `fgex_rules_fwd` is filter-only:
     #: mangle has no forward hook in this layout, which is why a mangle rule in forward
     #: mode is refused by the router before it gets here.
     rules_chains = [
-        ("filter", rules_chain_in), ("filter", rules_chain_out), ("filter", rules_chain_fwd),
-        ("mangle", rules_chain_in), ("mangle", rules_chain_out),
+        (filter_table, rules_chain_in), (filter_table, rules_chain_out),
+        (filter_table, rules_chain_fwd),
+        (mangle_table, rules_chain_in), (mangle_table, rules_chain_out),
     ]
-
-    def _table(self, which: str) -> str:
-        return self.filter_table if which == "filter" else self.mangle_table
 
     def _skeleton(self, policy: str):
         """Everything that has to exist before a single rule can be added.
@@ -93,159 +101,65 @@ class FiregexTables(NFTableManager):
         checked had to, because the chain belonged to iptables and emptying it was not
         firegex's to do.
         """
-        for family in ("ip", "ip6"):
+        for family in FAMILIES:
             for table in (self.filter_table, self.mangle_table):
                 yield {"add": {"table": {"name": table, "family": family}}}
-            for which, chain in self.rules_chains:
-                yield {"add": {"chain": {
-                    "family": family, "table": self._table(which), "name": chain,
-                }}}
-            for which, chain, hook, prio, follows_policy, target in self.base_chains:
-                table = self._table(which)
+            for table, chain in self.rules_chains:
+                yield {"add": {"chain": {"family": family, "table": table, "name": chain}}}
+            for table, chain, hook, prio, follows_policy, target in self.base_chains:
                 yield {"add": {"chain": {
                     "family": family, "table": table, "name": chain,
                     "type": "filter", "hook": hook, "prio": prio,
                     "policy": policy if follows_policy else Action.ACCEPT,
                 }}}
                 yield {"flush": {"chain": {"family": family, "table": table, "name": chain}}}
-                yield {"add": {"rule": {
-                    "family": family, "table": table, "chain": chain,
-                    "expr": [{"jump": {"target": target}}],
-                }}}
+                yield _rule(family, table, chain, {"jump": {"target": target}})
 
-    def init_comands(self, policy:str=Action.ACCEPT, opt:
-        FirewallSettings|None = None):
-        rules = list(self._skeleton(policy))
-        if opt is None:
-            return rules
-        
+    def init_commands(self, policy: str = Action.ACCEPT,
+                      opt: FirewallSettings | None = None) -> list[dict]:
+        """The chains, and in them the rules the settings stand for."""
+        commands = list(self._skeleton(policy))
+        if opt is not None:
+            commands += [
+                _rule(family, self.filter_table, chain, *expr)
+                for family in FAMILIES for chain, *expr in self._settings_rules(family, opt)
+            ]
+        return commands
+
+    def _settings_rules(self, family: str, opt: FirewallSettings):
+        """One `(chain, *expr)` per rule, in the order they are evaluated."""
+        v6 = family == "ip6"
+        arriving, leaving, crossing = (
+            self.rules_chain_in, self.rules_chain_out, self.rules_chain_fwd)
+        state = {"ct": {"key": "state"}}
+
+        def udp(field: str, port: int) -> dict:
+            return nft_match(nft_field("udp", field), port)
+
+        def to_group(address: str, port: int) -> tuple:
+            """Multicast, which arrives with nobody having asked for it."""
+            return (arriving, nft_match(nft_field(family, "daddr"), nftables_int_to_json(address)),
+                    udp("dport", port), ACCEPT)
+
         if opt.allow_loopback:
-            rules.extend([
-                { "add":{ "rule": {
-                    "family": "ip", "table": self.filter_table, "chain": self.rules_chain_out,
-                    "expr": [{ "match": { "op": "==", "left": { "meta": { "key": "oif" }}, "right": "lo"}},{"accept": None}]
-                }}},
-                { "add":{ "rule": {
-                    "family": "ip", "table": self.filter_table, "chain": self.rules_chain_in,
-                    "expr": [{ "match": { "op": "==", "left": { "meta": { "key": "iif" }}, "right": "lo"}},{"accept": None}]
-                }}},
-                { "add":{ "rule": {
-                    "family": "ip6", "table": self.filter_table, "chain": self.rules_chain_out,
-                    "expr": [{ "match": { "op": "==", "left": { "meta": { "key": "oif" }}, "right": "lo"}},{"accept": None}]
-                }}},
-                { "add":{ "rule": {
-                    "family": "ip6", "table": self.filter_table, "chain": self.rules_chain_in,
-                    "expr": [{ "match": { "op": "==", "left": { "meta": { "key": "iif" }}, "right": "lo"}},{"accept": None}]
-                }}}
-            ])
+            yield leaving, nft_match(nft_meta("oif"), "lo"), ACCEPT
+            yield arriving, nft_match(nft_meta("iif"), "lo"), ACCEPT
         if opt.allow_established:
-            rules.extend([
-                { "add":{ "rule": {
-                    "family": "ip", "table": self.filter_table, "chain": self.rules_chain_in,
-                    "expr": [{ "match": {"op": "in", "left": { "ct": { "key": "state" }},"right": ["related", "established"]} },{ "accept": None }]
-                }}},
-                { "add":{ "rule": {
-                    "family": "ip", "table": self.filter_table, "chain": self.rules_chain_fwd,
-                    "expr": [{ "match": {"op": "in", "left": { "ct": { "key": "state" }},"right": ["related", "established"]} },{ "accept": None }]
-                }}},
-                { "add":{ "rule": {
-                    "family": "ip6", "table": self.filter_table, "chain": self.rules_chain_in,
-                    "expr": [{ "match": {"op": "in", "left": { "ct": { "key": "state" }},"right": ["related", "established"]} },{ "accept": None }]
-                }}},
-                { "add":{ "rule": {
-                    "family": "ip6", "table": self.filter_table, "chain": self.rules_chain_fwd,
-                    "expr": [{ "match": {"op": "in", "left": { "ct": { "key": "state" }},"right": ["related", "established"]} },{ "accept": None }]
-                }}}
-            ])
+            for chain in (arriving, crossing):
+                yield chain, nft_match(state, ["related", "established"], "in"), ACCEPT
         if opt.drop_invalid:
-            rules.extend([
-                { "add":{ "rule": {
-                    "family": "ip", "table": self.filter_table, "chain": self.rules_chain_in,
-                    "expr": [{ "match": {"op": "==", "left": { "ct": { "key": "state" }},"right": "invalid"} },{ "drop": None }]
-                }}},
-                { "add":{ "rule": {
-                    "family": "ip6", "table": self.filter_table, "chain": self.rules_chain_in,
-                    "expr": [{ "match": {"op": "==", "left": { "ct": { "key": "state" }},"right": "invalid"} },{ "drop": None }]
-                }}}
-            ])
+            yield arriving, nft_match(state, "invalid"), DROP
         if opt.allow_icmp:
-            rules.extend([
-                { "add":{ "rule": {
-                    "family": "ip", "table": self.filter_table, "chain": self.rules_chain_in,
-                    "expr": [{ "match": { "op": "==", "left": { "meta": { "key": "l4proto" } }, "right": "icmp"} },{ "accept": None }]
-                }}},
-                { "add":{ "rule": {
-                    "family": "ip", "table": self.filter_table, "chain": self.rules_chain_fwd,
-                    "expr": [{ "match": { "op": "==", "left": { "meta": { "key": "l4proto" } }, "right": "icmp"} },{ "accept": None }]
-                }}},
-                { "add":{ "rule": {
-                    "family": "ip6", "table": self.filter_table, "chain": self.rules_chain_in,
-                    "expr": [{ "match": { "op": "==", "left": { "meta": { "key": "l4proto" } }, "right": "ipv6-icmp"} },{ "accept": None }]
-                }}},
-                { "add":{ "rule": {
-                    "family": "ip6", "table": self.filter_table, "chain": self.rules_chain_fwd,
-                    "expr": [{ "match": { "op": "==", "left": { "meta": { "key": "l4proto" } }, "right": "ipv6-icmp"} },{ "accept": None }]
-                }}}
-            ])
+            for chain in (arriving, crossing):
+                yield chain, nft_match(nft_meta("l4proto"), "ipv6-icmp" if v6 else "icmp"), ACCEPT
         if opt.multicast_dns:
-            rules.extend([
-                { "add":{ "rule": {
-                    "family": "ip", "table": self.filter_table, "chain": self.rules_chain_in,
-                    "expr": [
-                        { 'match': {'left': {'payload': {'protocol': "ip", 'field': 'daddr'}}, 'op': '==', 'right': nftables_int_to_json("224.0.0.251/32")} },
-                        { 'match': {'left': {'payload': {'protocol': "udp", 'field': 'dport'}}, 'op': '==', 'right': 5353} },
-                        { "accept": None }
-                    ]
-                }}},
-                { "add":{ "rule": {
-                    "family": "ip6", "table": self.filter_table, "chain": self.rules_chain_in,
-                    "expr": [
-                        { 'match': {'left': {'payload': {'protocol': "ip6", 'field': 'daddr'}}, 'op': '==', 'right': nftables_int_to_json("ff02::fb/128")} },
-                        { 'match': {'left': {'payload': {'protocol': "udp", 'field': 'dport'}}, 'op': '==', 'right': 5353} },
-                        { "accept": None }
-                    ]
-                }}},
-            ])
+            yield to_group("ff02::fb" if v6 else "224.0.0.251", 5353)
         if opt.allow_upnp:
-            rules.extend([
-                { "add":{ "rule": {
-                    "family": "ip", "table": self.filter_table, "chain": self.rules_chain_in,
-                    "expr": [
-                        { 'match': {'left': {'payload': {'protocol': "ip", 'field': 'daddr'}}, 'op': '==', 'right': nftables_int_to_json("239.255.255.250/32")} },
-                        { 'match': {'left': {'payload': {'protocol': "udp", 'field': 'dport'}}, 'op': '==', 'right': 1900} },
-                        { "accept": None }
-                    ]
-                }}},
-                { "add":{ "rule": {
-                    "family": "ip6", "table": self.filter_table, "chain": self.rules_chain_in,
-                    "expr": [
-                        { 'match': {'left': {'payload': {'protocol': "ip6", 'field': 'daddr'}}, 'op': '==', 'right': nftables_int_to_json("ff02::f/128")} },
-                        { 'match': {'left': {'payload': {'protocol': "udp", 'field': 'dport'}}, 'op': '==', 'right': 1900} },
-                        { "accept": None }
-                    ]
-                }}},
-            ])
+            yield to_group("ff02::f" if v6 else "239.255.255.250", 1900)
         if opt.allow_dhcp:
-            rules.extend([
-                { "add":{ "rule": {
-                    "family": "ip", "table": self.filter_table, "chain": self.rules_chain_in,
-                    "expr": [
-                        { 'match': {'left': {'payload': {'protocol': "udp", 'field': 'sport'}}, 'op': '==', 'right': 67} },
-                        { 'match': {'left': {'payload': {'protocol': "udp", 'field': 'dport'}}, 'op': '==', 'right': 68} },
-                        { "accept": None }
-                    ]
-                }}},
-                { "add":{ "rule": {
-                    "family": "ip6", "table": self.filter_table, "chain": self.rules_chain_in,
-                    "expr": [
-                        { 'match': {'left': {'payload': {'protocol': "udp", 'field': 'sport'}}, 'op': '==', 'right': 547} },
-                        { 'match': {'left': {'payload': {'protocol': "udp", 'field': 'dport'}}, 'op': '==', 'right': 546} },
-                        { "accept": None }
-                    ]
-                }}},
-            ])
-        return rules
-    
+            server, client = (547, 546) if v6 else (67, 68)
+            yield arriving, udp("sport", server), udp("dport", client), ACCEPT
+
     def __init__(self):
         # Taking the firewall down is now deleting what firegex owns, nothing more.
         # This used to have to put things *back*: the base chains were the host's, so
@@ -256,14 +170,14 @@ class FiregexTables(NFTableManager):
         # there fails the whole thing; adding one that already exists does nothing.
         self._teardown = [
             command
-            for family in ("ip", "ip6")
+            for family in FAMILIES
             for table in (self.filter_table, self.mangle_table)
             for command in (
                 {"add": {"table": {"name": table, "family": family}}},
                 {"delete": {"table": {"name": table, "family": family}}},
             )
         ]
-        super().__init__(self.init_comands(), self._teardown)
+        super().__init__(self.init_commands(), self._teardown)
 
     def intact(self) -> bool:
         """Whether the firewall firegex installed is still in the kernel.
@@ -302,10 +216,8 @@ class FiregexTables(NFTableManager):
                 table=Table.FILTER
             ))
         
-        # No hooking step any more: the base chains are firegex's own and `_skeleton`
-        # already pointed each of them at its rules chain.
-        rules = self.init_comands(policy, opt) + self.get_rules(*srvs) + self.dnat_rules(opt)
-        self.cmd(*self._teardown, *rules)
+        self.cmd(*self._teardown, *self.init_commands(policy, opt), *self.get_rules(*srvs),
+                 *self.dnat_rules(opt))
 
     def dnat_rules(self, opt: FirewallSettings | None) -> list[dict]:
         """Leave port-forwarded traffic to the rules that forwarded it, when no rule of
@@ -326,88 +238,71 @@ class FiregexTables(NFTableManager):
         if opt is None or not opt.allow_dnat:
             return []
         matches = [
-            {"match": {"op": "in", "left": {"ct": {"key": "status"}}, "right": "dnat"}},
+            nft_match({"ct": {"key": "status"}}, "dnat", "in"),
             # What the containers send, to each other and out. Leaving only the published
             # ports to the runtime was the first version, and with the policy at drop it
             # cut a web container off from its database on the same bridge, and every
             # container off from the network — neither of which met firegex's policy
             # while its rules lived in iptables' `FORWARD` beside Docker's own accepts.
-            *({"match": {"op": "==", "left": {"meta": {"key": "iifname"}}, "right": bridge}}
-              for bridge in CONTAINER_BRIDGES),
+            *(nft_match(nft_meta("iifname"), bridge) for bridge in CONTAINER_BRIDGES),
         ]
         return [
-            {"add": {"rule": {
-                "family": family, "table": self.filter_table, "chain": "fgex_forward",
-                "expr": [match, {"accept": None}],
-            }}}
-            for family in ("ip", "ip6")
+            _rule(family, self.filter_table, "fgex_forward", match, ACCEPT)
+            for family in FAMILIES
             for match in matches
         ]
 
-    def get_rules(self,*srvs:Rule):
-        rules = []
-        final_srvs:list[Rule] = []
-        for ele in srvs:
-            if ele.proto == Protocol.BOTH:
-                # Copies both ways: the rule handed in is the caller's, and rewriting its
-                # protocol in place turned a stored "both" into "tcp" for whoever read it
-                # next.
-                udp_rule = copy.deepcopy(ele)
-                udp_rule.proto = Protocol.UDP.value
-                tcp_rule = copy.deepcopy(ele)
-                tcp_rule.proto = Protocol.TCP.value
-                final_srvs.extend((udp_rule, tcp_rule))
+    def get_rules(self, *srvs: Rule) -> list[dict]:
+        """The operator's rules, in their order."""
+        return [
+            command
+            for srv in srvs
+            for proto in ((Protocol.UDP, Protocol.TCP) if srv.proto == Protocol.BOTH
+                          else (Protocol(srv.proto),))
+            for command in self._commands(srv, proto)
+        ]
+
+    def _commands(self, srv: Rule, proto: Protocol) -> list[dict]:
+        """One rule for one protocol: for the family its addresses are of, or for both."""
+        families = FAMILIES
+        expr = []
+        # On output only the leaving interface exists and on input only the arriving one,
+        # so an interface named in either field is read as that one.
+        for value, field, iface in (
+            (srv.src, "saddr", "oifname" if srv.output_mode else "iifname"),
+            (srv.dst, "daddr", "iifname" if srv.input_mode else "oifname"),
+        ):
+            if value == "":
                 continue
-            final_srvs.append(ele)
+            if is_ip_parse(value):
+                families = (ip_family(value),)
+                expr.append(nft_match(nft_field(ip_family(value), field), nftables_int_to_json(value)))
+            else:
+                expr.append(nft_match(nft_meta(iface), value))
 
-        for srv in final_srvs:
-            # Per rule. It was set once, before the loop, and narrowed by the first rule
-            # naming an address — so every rule after that one was installed for that
-            # family only: an "accept port 80" written below an IPv4 rule did not exist
-            # for IPv6, and with the policy at drop every IPv6 client was refused.
-            families = ["ip", "ip6"]
-            ip_filters = []
-            
-            if srv.src != "":
-                if is_ip_parse(srv.src):
-                    ip_filters.append({'match': {'left': {'payload': {'protocol': ip_family(srv.src), 'field': 'saddr'}}, 'op': '==', 'right': nftables_int_to_json(srv.src)}})
-                    families = [ip_family(srv.src)]
-                else:
-                    iface_key = "oifname" if srv.output_mode else "iifname"
-                    ip_filters.append({"match": { "op": "==", "left": { "meta": { "key": iface_key } }, "right": srv.src} })
-            
-            if srv.dst != "":
-                if is_ip_parse(srv.dst):
-                    ip_filters.append({'match': {'left': {'payload': {'protocol': ip_family(srv.dst), 'field': 'daddr'}}, 'op': '==', 'right': nftables_int_to_json(srv.dst)}})
-                    families = [ip_family(srv.dst)]
-                else:
-                    iface_key = "iifname" if srv.input_mode else "oifname"
-                    ip_filters.append({"match": { "op": "==", "left": { "meta": { "key": iface_key } }, "right": srv.dst} })
-                
-            port_filters = []
-            if srv.proto not in [Protocol.ANY, Protocol.BOTH]:
-                if srv.port_src_from != 1 or srv.port_src_to != 65535: #Any Port
-                    port_filters.append({'match': {'left': {'payload': {'protocol': str(srv.proto), 'field': 'sport'}}, 'op': '>=', 'right': int(srv.port_src_from)}})
-                    port_filters.append({'match': {'left': {'payload': {'protocol': str(srv.proto), 'field': 'sport'}}, 'op': '<=', 'right': int(srv.port_src_to)}})
-                if srv.port_dst_from != 1 or srv.port_dst_to != 65535: #Any Port
-                    port_filters.append({'match': {'left': {'payload': {'protocol': str(srv.proto), 'field': 'dport'}}, 'op': '>=', 'right': int(srv.port_dst_from)}})
-                    port_filters.append({'match': {'left': {'payload': {'protocol': str(srv.proto), 'field': 'dport'}}, 'op': '<=', 'right': int(srv.port_dst_to)}})
-                if len(port_filters) == 0:
-                    port_filters.append({'match': {'left': {'meta': {'key': 'l4proto'}}, 'op': '==', 'right': srv.proto}}) #filter the protocol if no port is specified
-            
-            end_rules =  [{'accept': None} if srv.action == "accept" else {'reject': {}} if (srv.action == "reject" and not srv.output_mode) else {'drop': None}]
-            #If srv.output_mode is True, then the rule is in the output chain, so the reject action is not allowed
-            for fam in families:
-                rules.append({ "add":{ "rule": {
-                    "family": fam,
-                    # `srv.table` is the operator's word for what the rule does, kept in
-                    # the database and in the API; the table it lands in is firegex's.
-                    # The two were one string until that string was iptables' table.
-                    "table": NFT_TABLES.get(srv.table, self.filter_table),
-                    "chain": self.rules_chain_out if srv.output_mode else self.rules_chain_in if srv.input_mode else self.rules_chain_fwd,
-                    "expr": ip_filters + port_filters + end_rules
-                }}})
-        return rules
+        if proto != Protocol.ANY:
+            ports = [
+                nft_match(nft_field(proto.value, field), int(bound), op)
+                for field, first, last in (("sport", srv.port_src_from, srv.port_src_to),
+                                           ("dport", srv.port_dst_from, srv.port_dst_to))
+                if (first, last) != (1, 65535)
+                for op, bound in ((">=", first), ("<=", last))
+            ]
+            # The protocol has to be said by itself when no port says it.
+            expr += ports or [nft_match(nft_meta("l4proto"), proto.value)]
 
-    def add(self, *srvs:Rule):
-        self.cmd(*self.get_rules(*srvs))
+        if srv.action == Action.ACCEPT:
+            expr.append(ACCEPT)
+        elif srv.action == Action.REJECT and not srv.output_mode:
+            expr.append({"reject": {}})
+        else:
+            # A reject too, on the way out: there it is not allowed.
+            expr.append(DROP)
+
+        chain = (self.rules_chain_out if srv.output_mode
+                 else self.rules_chain_in if srv.input_mode else self.rules_chain_fwd)
+        # `srv.table` is the operator's word for what the rule does, kept in the database
+        # and in the API; the table it lands in is firegex's. The two were one string until
+        # that string was iptables' table.
+        table = NFT_TABLES.get(srv.table, self.filter_table)
+        return [_rule(family, table, chain, *expr) for family in families]

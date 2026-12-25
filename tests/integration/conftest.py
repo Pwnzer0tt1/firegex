@@ -48,11 +48,6 @@ class Layer:
     def proto(self) -> str:
         return "tls" if self.tls else "tcp"
 
-    @property
-    def inspects(self) -> bool:
-        """Whether a filter attached here would ever run."""
-        return self.transport in ("proxy", "nfqueue")
-
     def __str__(self) -> str:
         return (f"{self.transport}"
                 f"{'+tls' if self.tls else ''}"

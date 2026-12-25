@@ -548,3 +548,195 @@ def watch_full(req: HttpFullRequest):
     assert glob["heads"] == ["/a", "/b", "/c"]
     # A message's history is what came before it.
     assert glob["lengths"] == [[], ["/a"], ["/a", "/b"]], glob["lengths"]
+
+
+# --- what one direction has to be told by the other --------------------------------------
+# Whether a connection leaves HTTP, and whether a response has a body, are both decided by
+# a message travelling the other way. Read from one direction alone, each was a way past
+# every filter: `Upgrade` on a request the service ignores, and an answer to `HEAD`.
+
+EXCHANGE_CODE = """
+from firegex.pyfilters import pyfilter, ACCEPT
+from firegex.pyfilters.models import HttpRequest, HttpResponse
+requests, responses = [], []
+
+def shown(m):
+    return {
+        "url": m.url, "body": m.body, "should_upgrade": m.should_upgrade,
+        "ws": [bytes(f.data) for f in m.ws_stream], "stream": m.stream,
+    }
+
+@pyfilter
+def on_request(req: HttpRequest):
+    requests.append(shown(req))
+    return ACCEPT
+
+@pyfilter
+def on_response(res: HttpResponse):
+    responses.append({"status": res.status_code, **shown(res)})
+    return ACCEPT
+"""
+
+UPGRADE = (b"GET /ws HTTP/1.1\r\nHost: a\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n"
+           b"Sec-WebSocket-Extensions: permessage-deflate\r\n\r\n")
+AGREED = (b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n"
+          b"Sec-WebSocket-Extensions: permessage-deflate\r\n\r\n")
+OK = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi"
+NEXT = b"GET /next HTTP/1.1\r\nHost: a\r\n\r\n"
+
+
+def _exchange(*chunks: tuple[bytes, bool], settings: str = "") -> tuple[list[dict], list[dict]]:
+    glob = _run_code(EXCHANGE_CODE + settings, ["on_request", "on_response"], *chunks)
+    return glob["requests"], glob["responses"]
+
+
+def _frame(payload: bytes, client: bool = True, extensions=()) -> bytes:
+    from websockets.frames import Frame, Opcode
+
+    return Frame(Opcode.BINARY, payload).serialize(mask=client, extensions=list(extensions))
+
+
+@pytest.mark.parametrize("upgrade", [UPGRADE, UPGRADE.replace(b"websocket", b"anything")])
+def test_a_request_after_an_upgrade_the_service_ignored_is_still_a_request(upgrade):
+    """Any client can ask, and an ordinary service answers as if it had not: the connection
+    is HTTP, and what comes next on it is another request."""
+    requests, _ = _exchange((upgrade, True), (OK, False), (NEXT, True))
+    assert [r["url"] for r in requests] == ["/ws", "/next"]
+    assert requests[0]["should_upgrade"] and not requests[1]["should_upgrade"]
+
+
+def test_a_request_pipelined_behind_an_upgrade_is_still_a_request():
+    requests, _ = _exchange((UPGRADE + NEXT, True))
+    assert [r["url"] for r in requests] == ["/ws", "/next"]
+
+
+def test_an_upgrade_the_service_agreed_to_is_read_as_websocket():
+    """Both directions, compressed as the two ends agreed, and shown with the request that
+    opened it — each handshake message once."""
+    from websockets.extensions.permessage_deflate import PerMessageDeflate
+
+    client, server = (PerMessageDeflate(False, False, 15, 15) for _ in range(2))
+    requests, responses = _exchange(
+        (UPGRADE, True), (AGREED, False),
+        (_frame(b"first" * 9, extensions=[client]), True),
+        (_frame(b"answer" * 9, client=False, extensions=[server]), False),
+        (_frame(b"first" * 9, extensions=[client]) + _frame(b"plain"), True),
+    )
+    assert [r["ws"] for r in requests] == [
+        [], [b"first" * 9], [b"first" * 9, b"first" * 9, b"plain"]]
+    assert {r["url"] for r in requests} == {"/ws"}
+    assert [r["ws"] for r in responses] == [[], [b"answer" * 9]]
+    assert responses[0]["should_upgrade"]
+
+
+def test_a_frame_split_across_packets_is_read_once_it_is_whole():
+    frame = _frame(b"A" * 300)
+    requests, _ = _exchange((UPGRADE, True), (AGREED, False),
+                            (frame[:1], True), (frame[1:5], True), (frame[5:], True))
+    assert requests[-1]["ws"] == [b"A" * 300]
+
+
+def test_a_frame_sent_without_waiting_for_the_answer_is_read_as_a_frame():
+    requests, _ = _exchange((UPGRADE + _frame(b"early"), True))
+    assert requests[-1]["ws"] == [b"early"]
+
+
+def test_taking_bytes_for_a_frame_ends_when_the_service_refuses_the_upgrade():
+    """The bytes are the client's to choose, so they cannot be what settles it."""
+    requests, _ = _exchange((UPGRADE + _frame(b"early"), True), (OK, False), (NEXT, True))
+    assert requests[-1]["url"] == "/next"
+
+
+def test_a_protocol_that_is_not_websocket_is_shown_as_it_arrives():
+    agreed = b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: raw\r\n\r\n"
+    requests, responses = _exchange(
+        (UPGRADE, True), (agreed + b"\x00hello", False), (b"\x01world", True))
+    assert responses[-1]["stream"] == b"\x00hello"
+    assert requests[-1]["stream"] == b"\x01world"
+
+
+def test_a_tunnel_opened_by_connect_is_shown_as_it_arrives():
+    connect = b"CONNECT a:443 HTTP/1.1\r\nHost: a:443\r\n\r\n"
+    requests, responses = _exchange(
+        (connect, True), (b"HTTP/1.1 200 OK\r\n\r\n", False),
+        (b"GET / looks like HTTP", True), (b"and back", False))
+    assert requests[-1]["stream"] == b"GET / looks like HTTP"
+    assert responses[-1]["stream"] == b"and back"
+
+
+def test_the_response_after_an_answer_to_head_is_not_taken_for_its_body():
+    """An answer to HEAD states the length of a body it does not carry."""
+    head = b"HEAD / HTTP/1.1\r\nHost: a\r\n\r\n"
+    length = b"HTTP/1.1 200 OK\r\nContent-Length: 500\r\n\r\n"
+    _, responses = _exchange((head, True), (length, False), (NEXT, True), (OK, False))
+    assert responses[-1]["body"] == b"hi"
+    assert [r["status"] for r in responses] == [200, 200]
+
+
+def test_an_interim_response_does_not_answer_the_request():
+    head = b"HEAD / HTTP/1.1\r\nHost: a\r\n\r\n"
+    _, responses = _exchange(
+        (head + NEXT, True),
+        (b"HTTP/1.1 103 Early Hints\r\n\r\n", False),
+        (b"HTTP/1.1 200 OK\r\nContent-Length: 500\r\n\r\n" + OK, False))
+    assert responses[-1]["body"] == b"hi"
+
+
+# --- streams past the cap ------------------------------------------------------------------
+
+def test_a_websocket_is_still_read_after_its_stream_was_flushed():
+    """The flush threw the opening request away with the frames, so from a megabyte on no
+    frame was ever shown again."""
+    requests, _ = _exchange(
+        (UPGRADE, True), (AGREED, False),
+        *[(_frame(b"A" * 300), True)] * 10, (_frame(b"the last"), True),
+        settings="\nFGEX_STREAM_MAX_SIZE = 1000\n")
+    assert requests[-1]["ws"][-1] == b"the last"
+    assert requests[-1]["url"] == "/ws"
+    assert max(sum(map(len, r["ws"])) for r in requests) <= 1000
+
+
+def test_a_frame_larger_than_the_cap_does_not_hide_the_ones_after_it():
+    large = _frame(b"A" * 5000)
+    requests, _ = _exchange(
+        (UPGRADE, True), (AGREED, False),
+        *[(large[at:at + 700], True) for at in range(0, len(large), 700)],
+        (_frame(b"after"), True),
+        settings="\nFGEX_STREAM_MAX_SIZE = 1000\n")
+    assert requests[-1]["ws"] == [b"after"]
+
+
+def test_accepting_a_full_stream_gives_the_rest_of_it_up():
+    """`ACCEPT` is "stop calling filters, accept the rest". It used to raise with a filter
+    on each direction, and to pick the stream up again at the next packet small enough."""
+    settings = ("\nfrom firegex.pyfilters import FullStreamAction\n"
+                "FGEX_STREAM_MAX_SIZE = 100\nFGEX_FULL_STREAM_ACTION = FullStreamAction.ACCEPT\n")
+    upload = b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 20\r\n\r\n"
+    download = b"HTTP/1.1 404 No\r\nContent-Length: 200\r\n\r\n"
+    requests, responses = _exchange(
+        (upload, True), (b"b" * 200, True), (b"b" * 20, True), (NEXT, True), (OK, False),
+        (download, False), (b"b" * 200, False), (OK, False), settings=settings)
+    assert [r["url"] for r in requests] == ["/"]
+    assert [r["status"] for r in responses] == [200, 404], "given up together, or not at all"
+
+
+def test_a_stream_beside_another_model_has_no_holes():
+    """A chunk for which one parameter had nothing to give was not shown to the next one,
+    which went on assembling its stream without it."""
+    code = """
+from firegex.pyfilters import pyfilter, ACCEPT
+from firegex.pyfilters.models import HttpRequest, TCPInputStream
+streams = []
+@pyfilter
+def both(req: HttpRequest, stream: TCPInputStream):
+    streams.append(stream.data)
+    return ACCEPT
+"""
+    pieces = [b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 6\r\n\r\nab", b"cd", b"ef"]
+    glob = _run_code(code, ["both"], *[(piece, True) for piece in pieces])
+    assert glob["streams"][-1] == b"".join(pieces)
+
+
+def test_bytes_after_a_gzip_body_do_not_hide_it():
+    raw = _response("gzip", gzip.compress(b"one") + gzip.compress(b"two") + b"trailing")
+    assert final(run((raw, False)), "response")["body"] == b"onetwo"

@@ -1,6 +1,7 @@
-import { useQuery } from "@tanstack/react-query"
+import { useQuery, useQueryClient } from "@tanstack/react-query"
+import { useState } from "react"
 import { ServerResponse } from "../../js/models"
-import { deleteapi, getapi, postapi, putapi } from "../../js/utils"
+import { deleteapi, errorNotify, getapi, getErrorMessage, okNotify, postapi, putapi } from "../../js/utils"
 
 /** How a service's traffic is intercepted. Independent of what filters it runs. */
 export enum Transport {
@@ -132,37 +133,6 @@ export const edgeUnder = (edge: string, proto: string) =>
         : edge === L4.TLS || edge === L4.QUIC ? edge
         : edge === L4.UDP ? L4.QUIC : L4.TCP
 
-/**
- * What an address of this service may be reached over.
- *
- * One answer for every protocol but `http`, which is the one that means "each address
- * says" — and says it in the same words a service speaks: in the clear, under TLS, or
- * over QUIC.
- */
-export const addressEdges = (proto: string): string[] =>
-    proto === L4.HTTP ? [L4.TCP, L4.TLS, L4.QUIC] : [proto]
-
-/** Whether an address of this service has to say which transport it is on. */
-export const addressPicksProto = (proto: string) => proto === L4.HTTP
-
-/**
- * Whether a network layer can carry a protocol at all.
- *
- * One fact, read by both controls that depend on it: the protocol picker hides what the
- * chosen layer cannot carry, and the layer picker disables what cannot carry the chosen
- * protocol. Written twice, the two would drift and the form would offer a combination
- * the backend refuses — which it does refuse, in `Transport.check()`, and being told no
- * after filling in a form is a worse way to learn it.
- *
- * Only the two protocols that have to be decrypted constrain anything: decrypting means
- * terminating the connection, which is what the proxy layer does and the other two
- * deliberately do not.
- */
-export const carries = (transport: string, proto: string): boolean =>
-    !decrypts({ proto }) || transport === Transport.PROXY
-
-
-
 /** Which half of the traffic a pattern is matched against. */
 export enum Mode {
     CLIENT_TO_SERVER = "C",
@@ -283,6 +253,11 @@ export type ServiceSettings = {
 export type ServiceAddResponse = {
     status: string,
     service_id?: string,
+}
+
+export type AddressAddResponse = {
+    status: string,
+    address_id?: string,
 }
 
 export type Filter = {
@@ -441,12 +416,6 @@ export const servicesQuery = () => useQuery({
     queryFn: services.list,
 })
 
-export const serviceAddressesQuery = (service_id: string) => useQuery({
-    queryKey: [...serviceQueryKey, service_id, "addresses"],
-    queryFn: () => services.addresses(service_id),
-    enabled: !!service_id,
-})
-
 /**
  * The statistics for one window.
  *
@@ -454,6 +423,9 @@ export const serviceAddressesQuery = (service_id: string) => useQuery({
  * than a refetch that momentarily shows the old numbers under the new label. A relative
  * range is keyed by its length, not by the instants it resolves to, or every socket
  * event would land on a key nobody is holding.
+ *
+ * A relative range is polled: it ends now, and a block does not emit the `update` event
+ * — a flood of them would flood every browser — so nothing else would move it on.
  */
 export const serviceStatsQuery = (
     service_id: string, range: { from?: number, to?: number, seconds?: number, step?: number | null },
@@ -462,6 +434,7 @@ export const serviceStatsQuery = (
         range.seconds ?? `${range.from}-${range.to}`, range.step ?? "auto"],
     queryFn: () => services.stats(service_id, range),
     enabled: !!service_id,
+    refetchInterval: range.seconds ? 30_000 : false,
 })
 
 export const serviceFiltersQuery = (service_id: string) => useQuery({
@@ -494,11 +467,37 @@ export const filterRegexesQuery = (service_id: string, filter_id: string) => use
     enabled: !!service_id && !!filter_id,
 })
 
+/**
+ * Runs the changes one part of the page makes to a service, one at a time.
+ *
+ * Says why when one is refused and brings the page up to date when it is not.
+ * `run` resolves to whether it went through.
+ */
+export function useServiceAction() {
+    const queryClient = useQueryClient()
+    const [busy, setBusy] = useState(false)
+
+    const run = async (
+        what: () => Promise<string | undefined>, failure: string, success?: [title: string, text: string],
+    ) => {
+        setBusy(true)
+        const err = await what().catch(getErrorMessage)
+        setBusy(false)
+        if (err) {
+            errorNotify(failure, err)
+            return false
+        }
+        if (success) okNotify(...success)
+        queryClient.invalidateQueries({ queryKey: serviceQueryKey })
+        return true
+    }
+    return { busy, run }
+}
+
 const done = ({ status }: ServerResponse) => status === "ok" ? undefined : status
 
 export const services = {
     list: async () => await getapi("services") as Service[],
-    info: async (id: string) => await getapi(`services/${id}`) as Service,
     add: async (data: ServiceAddForm) => await postapi("services", data) as ServiceAddResponse,
     edit: async (id: string, data: ServiceSettings) =>
         done(await putapi(`services/${id}`, data) as ServerResponse),
@@ -506,9 +505,8 @@ export const services = {
     start: async (id: string) => done(await postapi(`services/${id}/start`) as ServerResponse),
     stop: async (id: string) => done(await postapi(`services/${id}/stop`) as ServerResponse),
 
-    addresses: async (id: string) => await getapi(`services/${id}/addresses`) as Address[],
     addAddress: async (id: string, data: AddressForm) =>
-        done(await postapi(`services/${id}/addresses`, data) as ServerResponse),
+        await postapi(`services/${id}/addresses`, data) as AddressAddResponse,
     editAddress: async (id: string, aid: string, data: AddressForm) =>
         done(await putapi(`services/${id}/addresses/${aid}`, data) as ServerResponse),
     deleteAddress: async (id: string, aid: string) =>

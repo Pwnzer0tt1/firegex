@@ -1,12 +1,13 @@
-import { ActionIcon, Alert, Badge, Box, Divider, Group, Popover, SegmentedControl, Space, Stack, Text, Tooltip } from '@mantine/core';
+import { ActionIcon, Badge, Box, Divider, Group, Popover, SegmentedControl, Space, Stack, Text, Tooltip } from '@mantine/core';
 import { useState } from 'react';
 import { FaMinus, FaPlus } from 'react-icons/fa';
 import { IoInformationCircleOutline } from 'react-icons/io5';
-import { carries, L4, Transport } from './utils';
+import { L4, Transport } from './utils';
 import { LEVEL_COLOR } from '../Shell/ui';
 
 /**
- * Choosing the network layer.
+ * Choosing the network layer of a service in the clear. One that is decrypted has a single
+ * layer that can do it, and the form says so instead of showing this.
  *
  * Three lines in the form — the control, and one sentence about what is selected — with
  * the trade a click away in a popover. Earlier attempts put the whole comparison inline,
@@ -21,15 +22,8 @@ type Layer = {
     line: string,
     good: string[],
     bad: string[],
-    /** Folded in when the service speaks UDP, where the trade moves. */
+    /** Added when the service speaks UDP. */
     udpGood?: string[],
-    udpBad?: string[],
-    /** And when it speaks QUIC, where it moves again and further. */
-    quicGood?: string[],
-    quicBad?: string[],
-    /** And when it speaks HTTP, which is every version of it at once. */
-    httpGood?: string[],
-    httpBad?: string[],
 }
 
 const LAYERS: Record<string, Layer> = {
@@ -37,7 +31,6 @@ const LAYERS: Record<string, Layer> = {
         line: "Terminates and reopens the connection — the faster of the two, and the only one that can decrypt TLS or QUIC.",
         good: [
             "Carries bulk traffic 2-5× faster, and scales better with threads",
-            "Python filters rewrite a payload exactly, at any length",
             "The kernel does the reassembly",
             "Any number of filters, in one process",
             "A slow filter slows the sender; nothing is dropped",
@@ -46,33 +39,7 @@ const LAYERS: Record<string, Layer> = {
         bad: [
             "Fail-open is rebuilt in userspace, not the kernel's",
         ],
-        udpGood: [
-            "One relay socket per address — no per-datagram state to recover",
-            "Your service still sees the real client address (transparent IP spoofing)",
-        ],
-        quicGood: [
-            "The only layer that can see inside QUIC at all",
-            "Every stream is filtered on its own, with its own state",
-            "One endpoint per address, and the client address still reaches the service",
-            "Each stream reaches firegex0 as its own TCP stream, HTTP/3 as HTTP/1.1",
-        ],
-        quicBad: [
-            "No 0-RTT: early data is replayable, and a refusal cannot be taken back",
-            "No datagrams on HTTP/3, and no WebTransport",
-            "A refused stream closes the connection carrying it",
-        ],
-        httpGood: [
-            "HTTP/1.1, HTTP/2 and HTTP/3 through one chain, with one certificate",
-            "One filter file and one pattern cover all three: every version is shown as HTTP/1.1",
-            "Each address picks its own edge — cleartext, TLS, or HTTP/3",
-            "gRPC is filtered, request line and headers included, trailers included",
-            "TLS is decided per connection, so one port may serve both",
-        ],
-        httpBad: [
-            "A certificate is needed even for the cleartext addresses beside it",
-            "Every HTTP/2 stream is its own connection to a filter, unlike keep-alive on HTTP/1.1",
-            "Server push and CONNECT tunnels are refused rather than rendered",
-        ],
+        udpGood: ["One relay socket per address — no per-datagram state to recover"],
     },
     [Transport.NFQUEUE]: {
         line: "Verdicts on the real packets — nothing in the path, and the kernel keeps forwarding if a filter dies.",
@@ -85,9 +52,7 @@ const LAYERS: Record<string, Layer> = {
             "A userspace round trip per packet: a fraction of the bulk throughput",
             "Reassembly is rebuilt in userspace",
             "One process per filter, up to eight",
-            "A Python filter rewriting a TCP payload desynchronises the stream",
         ],
-        udpGood: ["Fully transparent on UDP, and Python rewrites datagrams exactly"],
     },
     [Transport.EXTERNAL]: {
         line: "Steers the traffic into a proxy you wrote — any protocol, but firegex inspects nothing.",
@@ -138,13 +103,7 @@ export default function LayerChoice({ value, onChange, proto }: {
     const [open, setOpen] = useState(false)
     const layer = LAYERS[value] ?? LAYERS[Transport.PROXY]
     const udp = proto === L4.UDP
-    const quic = proto === L4.QUIC
-    const http = proto === L4.HTTP
-    const unavailable = Object.keys(LABELS).filter(t => !carries(t, proto))
-    const good = [...layer.good, ...(udp ? layer.udpGood ?? [] : []),
-        ...(quic ? layer.quicGood ?? [] : []), ...(http ? layer.httpGood ?? [] : [])]
-    const bad = [...layer.bad, ...(udp ? layer.udpBad ?? [] : []),
-        ...(quic ? layer.quicBad ?? [] : []), ...(http ? layer.httpBad ?? [] : [])]
+    const good = [...layer.good, ...(udp ? layer.udpGood ?? [] : [])]
 
     return <>
         <Group justify="space-between" align="center" mb={6}>
@@ -170,7 +129,7 @@ export default function LayerChoice({ value, onChange, proto }: {
                         <Badge size="sm" radius="sm" variant="light" color="indigo">
                             {LABELS[value]}
                         </Badge>
-                        {udp || quic || http
+                        {udp
                             ? <Badge size="sm" radius="sm" variant="outline" color="gray">
                                 {proto.toUpperCase()}
                             </Badge>
@@ -180,7 +139,7 @@ export default function LayerChoice({ value, onChange, proto }: {
                     <Divider mb="sm" />
                     <Group align="flex-start" gap="lg" wrap="nowrap">
                         <Points items={good} good />
-                        <Points items={bad} good={false} />
+                        <Points items={layer.bad} good={false} />
                     </Group>
                 </Popover.Dropdown>
             </Popover>
@@ -188,23 +147,11 @@ export default function LayerChoice({ value, onChange, proto }: {
         {/* Inside the form's advanced settings, not in the open: the proxy is the
             default and the answer for nearly every service, so NFQUEUE and the hand-off
             are offered here, beside the settings that depend on them, rather than asked
-            of everyone. Only shown for a service in the clear; an encrypted one has one
-            layer and the form says so in a line. */}
+            of everyone. */}
         <SegmentedControl fullWidth value={value} onChange={onChange}
-            data={Object.entries(LABELS).map(([transport, label]) => ({
-                label,
-                value: transport,
-                disabled: !carries(transport, proto),
-            }))}
+            data={Object.entries(LABELS).map(([transport, label]) => ({ label, value: transport }))}
         />
         <Space h={6} />
         <Text size="xs" c="dimmed">{layer.line}</Text>
-        {/* One line. What is worth reading here is which layers are out and why, not the
-            whole argument for it — that is what the documentation is for. */}
-        {unavailable.length > 0 ? <Text size="xs" c="dimmed" mt={4}>
-            {unavailable.map(t => LABELS[t]).join(" and ")} cannot carry encrypted
-            traffic: decrypting means terminating the connection, and only this layer
-            does that.
-        </Text> : null}
     </>
 }

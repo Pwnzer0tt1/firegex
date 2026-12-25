@@ -123,8 +123,9 @@ def test_the_nfqueue_layers_rules_are_all_taken_back(tables):
     handle.add(srv, queue_nums=[1000, 1001])
     # Two for traffic arriving, and two for this host's own to the address after a
     # container runtime rewrote it — the ones matched through conntrack, which `get()`
-    # only finds by their comment.
-    assert len(fake.rules) == 8, "two positions, two pairs of rules each"
+    # only finds by their comment. And, once for the whole chain, one each way holding a
+    # segment to what a queue can hand over whole.
+    assert len(fake.rules) == 10, "two positions, two pairs of rules each, and the clamp"
 
     handle.delete(srv)
     assert fake.rules == [], str(fake.rules)

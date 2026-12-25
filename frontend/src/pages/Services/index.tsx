@@ -38,7 +38,7 @@ export default function Services({ children }: { children: ReactNode }) {
     }, [list.isError])
 
     // A service's own page is a child route of this one; it brings its own header.
-    if (srv) return <>{children}</>
+    if (srv) return children
 
     const all = Array.isArray(list.data) ? list.data : []
     const shown = all.filter(s => matches(s, query))
@@ -94,6 +94,8 @@ export default function Services({ children }: { children: ReactNode }) {
             </div>
         </> : list.isLoading
             ? <LoadingOverlay visible />
+            : list.isError
+            ? <Text c="dimmed" ta="center" py="xl">The services could not be loaded.</Text>
             : <div className="fg-table-wrap" style={{ padding: "56px 24px", textAlign: "center" }}>
                 <Title order={3}>A service is a network layer with filters on top of it</Title>
                 <Text c="dimmed" mt="xs" maw={560} mx="auto">

@@ -1,7 +1,7 @@
 import { ActionIcon, Badge, Box, Code, Group, ScrollArea, Switch, Text, Tooltip } from '@mantine/core';
 import { useEffect, useRef, useState } from 'react';
 import { BsTrashFill } from 'react-icons/bs';
-import { socketio } from '../../js/utils';
+import { errorNotify, getErrorMessage, socketio } from '../../js/utils';
 import { LogEntry, services } from './utils';
 import { LEVEL_COLOR } from '../Shell/ui';
 
@@ -14,6 +14,17 @@ const COLOURS: Record<string, string> = {
 }
 
 const clock = (at: number) => new Date(at).toLocaleTimeString(undefined, { hour12: false })
+
+/**
+ * Keyed by seq because the tail and the lines pushed meanwhile overlap, and the same text
+ * at the same second is not the same line. Bounded here too: the panel is a tail, not a
+ * transcript.
+ */
+const append = (current: LogEntry[], entries: LogEntry[]) => {
+    const seen = new Set(current.map(e => e.seq))
+    const added = entries.filter(e => !seen.has(e.seq))
+    return added.length === 0 ? current : [...current, ...added].slice(-500)
+}
 
 /**
  * What the service is doing, as it does it.
@@ -31,25 +42,40 @@ export default function LogPanel({ serviceId }: { serviceId: string }) {
     followRef.current = follow
 
     useEffect(() => {
-        let live = true
-        setEntries([])
-        services.logs(serviceId).then(tail => { if (live) setEntries(tail) }).catch(() => { })
+        //: Lines pushed while the tail was on its way: it may have left before them, and
+        //  taking its place alone would lose them.
+        let pushed: LogEntry[] | null = null
 
+        const load = () => {
+            const meanwhile: LogEntry[] = pushed = []
+            services.logs(serviceId)
+                .then(tail => { if (pushed === meanwhile) setEntries(append(tail, meanwhile)) })
+                .catch(() => { })
+                .finally(() => { if (pushed === meanwhile) pushed = null })
+        }
         const onLog = (payload: { service_id: string, entries: LogEntry[] }) => {
             if (payload.service_id !== serviceId) return
-            setEntries(current => {
-                // Keyed by seq because a reconnect can replay what we already have, and
-                // the same text at the same second is not the same line.
-                const seen = new Set(current.map(e => e.seq))
-                const added = payload.entries.filter(e => !seen.has(e.seq))
-                if (added.length === 0) return current
-                // Bounded here too: the panel is a tail, not a transcript.
-                return [...current, ...added].slice(-500)
-            })
+            pushed?.push(...payload.entries)
+            setEntries(current => append(current, payload.entries))
         }
+
+        setEntries([])
+        load()
         socketio.on("log", onLog)
-        return () => { live = false; socketio.off("log", onLog) }
+        // Read again rather than carried on with: what was said while the connection was
+        // down was not pushed here, and a backend that restarted counts lines from zero —
+        // told apart by number, its new ones would pass for some already shown.
+        socketio.on("connect", load)
+        return () => {
+            pushed = null
+            socketio.off("log", onLog)
+            socketio.off("connect", load)
+        }
     }, [serviceId])
+
+    const clear = () => services.clearLogs(serviceId)
+        .then(err => err ? Promise.reject(err) : setEntries([]))
+        .catch(err => errorNotify("Could not clear the log", getErrorMessage(err)))
 
     useEffect(() => {
         if (!followRef.current || !viewport.current) return
@@ -69,7 +95,7 @@ export default function LogPanel({ serviceId }: { serviceId: string }) {
                 </Tooltip>
                 <Tooltip label="Clear" position="bottom">
                     <ActionIcon variant="light" color="red" size="sm"
-                        onClick={() => services.clearLogs(serviceId).then(() => setEntries([]))}>
+                        onClick={clear}>
                         <BsTrashFill size={12} />
                     </ActionIcon>
                 </Tooltip>

@@ -4,13 +4,13 @@ import { useForm } from '@mantine/form';
 import { useQueryClient } from '@tanstack/react-query';
 import { useEffect, useState } from 'react';
 import { BsPlusLg } from 'react-icons/bs';
-import { bareAddress, errorNotify, isAddressOrInterface, isInterfaceName, okNotify } from '../../js/utils';
+import { bareAddress, errorNotify, getErrorMessage, isAddressOrInterface, isInterfaceName, okNotify } from '../../js/utils';
 import { addressCapabilities } from './AddressOptions';
 import AddressRow from './AddressRow';
 import LayerChoice from './LayerChoice';
 import PemInput from './PemInput';
 import ProtocolChoice from './ProtocolChoice';
-import { Address, AddressForm, decrypts, edgeUnder, L4, needsCertificate, Upstream, Service, ServiceAddForm, serviceQueryKey, services, Transport } from './utils';
+import { Address, AddressForm, decrypts, edgeUnder, L4, needsCertificate, Upstream, Service, serviceQueryKey, services, Transport } from './utils';
 
 type AddressValues = {
     /** Set on a row that already exists, when editing: it is updated, not added. */
@@ -134,11 +134,9 @@ export default function AddEditService({ opened, onClose, edit }: {
         validate: {
             name: v => v !== "" ? null : "A name is required",
             // An empty field is "unchanged" only when there is something to leave
-            // unchanged: turning TLS on for a service that was never given a certificate
-            // used to be accepted here and refused by nginx on the next start, which is
-            // a failure the operator meets long after the edit that caused it. What is
-            // checked whenever something *was* typed is the PEM envelope, the same check
-            // the backend makes — so the wrong field is named instead of the whole form.
+            // unchanged. What is checked whenever something *was* typed is the PEM
+            // envelope, the same check the backend makes — so the wrong field is named
+            // instead of the whole form.
             tls_cert: (v, values) => {
                 if (!certNeededFor(values)) return null
                 if (v === "") return stored ? null : "A certificate is required"
@@ -185,97 +183,100 @@ export default function AddEditService({ opened, onClose, edit }: {
 
     const close = () => { onClose(); form.reset(); setError(null) }
 
-    const submit = async (values: FormValues) => {
-        if (values.addresses.length === 0) {
-            setError("Add at least one address for the service to be reached at")
-            return
-        }
-        setSubmitting(true)
+    //: The certificate only where something is decrypted, and only when one was given.
+    const settingsOf = (values: FormValues) => ({
+        name: values.name, proto: values.proto, transport: values.transport,
+        fail_open: values.fail_open,
+        max_connections: values.max_connections,
+        over_limit_forwards: values.over_limit_forwards,
+        first_byte_timeout: values.first_byte_timeout,
+        ...(certNeededFor(values) && values.tls_cert !== "" ? { tls_cert: values.tls_cert } : {}),
+        ...(certNeededFor(values) && values.tls_key !== "" ? { tls_key: values.tls_key } : {}),
+    })
+
+    /** Throws why a change was refused, so that what was meant to follow it does not. */
+    const must = async (change: Promise<string | undefined>) => {
+        const err = await change
+        if (err) throw err
+    }
+
+    /** Create the service; one that would not start exists all the same, and is said apart. */
+    const create = async (values: FormValues) => {
         // Sent only where it means something — the same rules the ⚙ on each row offers
         // them by. Everywhere else the backend refuses them rather than letting a stored
         // value sit there being read by nothing.
-        const addresses: AddressForm[] = values.addresses.map(a =>
-            addressPayload(a, values.proto, values.transport, false))
+        const addresses = values.addresses.map(a => addressPayload(a, values.proto, values.transport, false))
+        const res = await services.add({ ...settingsOf(values), addresses })
+        if (res.status !== "ok" || !res.service_id) throw res.status
+        if (values.autostart) {
+            const err = await services.start(res.service_id).catch(getErrorMessage)
+            if (err) errorNotify("The service was created but would not start", err)
+        }
+        okNotify("Service added", addresses.length === 1
+            ? `${values.name} will front ${addresses[0].ip_int}:${addresses[0].port}`
+            : `${values.name} will front ${addresses.length} addresses`)
+    }
 
-        try {
-            if (edit) {
-                // The service first, carrying the certificate an HTTPS row added here
-                // needs before that row can be. Its addresses are not sent with it.
-                const err = await services.edit(edit.service_id, {
-                    name: values.name, proto: values.proto, transport: values.transport,
-                    fail_open: values.fail_open,
-                    max_connections: values.max_connections,
-                    over_limit_forwards: values.over_limit_forwards,
-                    first_byte_timeout: values.first_byte_timeout,
-                    ...(certNeededFor(values) && values.tls_cert !== "" ? { tls_cert: values.tls_cert } : {}),
-                    ...(certNeededFor(values) && values.tls_key !== "" ? { tls_key: values.tls_key } : {}),
-                })
-                if (err) { setError(err); setSubmitting(false); return }
-                //: Then the addresses, one endpoint each, so only what changed has its
-                //  rules replaced. Removals first, so a row taken out and added back the
-                //  same does not collide with itself — except the last of the old ones,
-                //  which waits for the new rows: the backend refuses to remove the only address.
-                const id = edit.service_id
-                const before = edit.addresses ?? []
-                const kept = new Set(values.addresses.map(a => a.address_id).filter(Boolean))
-                const gone = before.filter(a => !kept.has(a.address_id))
-                const early = gone.length === before.length ? gone.slice(0, -1) : gone
-                const remove = (a: Address) => () => services.deleteAddress(id, a.address_id)
-                const isExt = values.transport === Transport.EXTERNAL
-                const steps: (() => Promise<string | undefined>)[] = [
-                    ...early.map(remove),
-                    ...values.addresses.filter(a => a.address_id).flatMap(a => {
-                        const was = before.find(b => b.address_id === a.address_id)!
-                        const now = addressPayload(a, values.proto, values.transport, true)
-                        const same = JSON.stringify(now)
-                            === JSON.stringify(addressPayload(rowOf(was), values.proto, values.transport, true))
-                            && (!isExt || (was.proxy_ip === a.proxy_ip && was.proxy_port === a.proxy_port))
-                        return same ? [] : [() => services.editAddress(id, a.address_id!, now)]
-                    }),
-                    ...values.addresses.filter(a => !a.address_id).map(a =>
-                        () => services.addAddress(id, addressPayload(a, values.proto, values.transport, false))),
-                    ...gone.slice(early.length).map(remove),
-                ]
-                for (const step of steps) {
-                    const stepErr = await step()
-                    // ponytail: not transactional — what was applied before a refusal stays.
-                    if (stepErr) {
-                        queryClient.invalidateQueries({ queryKey: serviceQueryKey })
-                        setError(stepErr); setSubmitting(false); return
-                    }
-                }
-                okNotify("Service updated", `${values.name} is saved`)
+    /**
+     * Save an existing one: its settings, then its addresses, one endpoint each, so only
+     * what changed has its rules replaced.
+     */
+    const save = async (service: Service, values: FormValues) => {
+        const id = service.service_id
+        // The service first, carrying the certificate an HTTPS row added here needs
+        // before that row can be.
+        await must(services.edit(id, settingsOf(values)))
+        const payload = (a: AddressValues, whole: boolean) => addressPayload(a, values.proto, values.transport, whole)
+        const before = service.addresses ?? []
+        const kept = new Set(values.addresses.map(a => a.address_id))
+        const gone = before.filter(a => !kept.has(a.address_id))
+        // Removals first, so a row taken out and added back the same does not collide
+        // with itself — except the last of the old ones, which waits for the new rows:
+        // the backend refuses to remove the only address.
+        const last = gone.length === before.length ? gone.pop() : undefined
+        for (const a of gone) await must(services.deleteAddress(id, a.address_id))
+        for (const [index, a] of values.addresses.entries()) {
+            const was = before.find(b => b.address_id === a.address_id)
+            if (was) {
+                const now = payload(a, true)
+                // Asked of the row itself as well: one that has never had a proxy is shown
+                // with a suggested one, which is still to be saved.
+                const newProxy = values.transport === Transport.EXTERNAL
+                    && (was.proxy_ip !== a.proxy_ip || was.proxy_port !== a.proxy_port)
+                if (newProxy || JSON.stringify(now) !== JSON.stringify(payload(rowOf(was), true)))
+                    await must(services.editAddress(id, was.address_id, now))
             } else {
-                const payload: ServiceAddForm = {
-                    name: values.name, proto: values.proto, transport: values.transport,
-                    fail_open: values.fail_open, addresses,
-                    max_connections: values.max_connections,
-                    over_limit_forwards: values.over_limit_forwards,
-                    first_byte_timeout: values.first_byte_timeout,
-                }
-                if (certNeededFor(values) && values.tls_cert !== "") payload.tls_cert = values.tls_cert
-                if (certNeededFor(values) && values.tls_key !== "") payload.tls_key = values.tls_key
-                const res = await services.add(payload)
-                if (res.status !== "ok" || !res.service_id) { setError(res.status); setSubmitting(false); return }
-                if (values.autostart) {
-                    const err = await services.start(res.service_id)
-                    if (err) errorNotify("The service was created but would not start", err)
-                }
-                okNotify("Service added", addresses.length === 1
-                    ? `${values.name} will front ${addresses[0].ip_int}:${addresses[0].port}`
-                    : `${values.name} will front ${addresses.length} addresses`)
+                const res = await services.addAddress(id, payload(a, false))
+                if (res.status !== "ok") throw res.status
+                // Known by its id from here on: should a later row be refused, saving
+                // again edits this one instead of adding it a second time.
+                form.setFieldValue(`addresses.${index}.address_id`, res.address_id)
             }
-            queryClient.invalidateQueries({ queryKey: serviceQueryKey })
+        }
+        if (last) await must(services.deleteAddress(id, last.address_id))
+        okNotify("Service updated", `${values.name} is saved`)
+    }
+
+    const submit = async (values: FormValues) => {
+        setSubmitting(true)
+        setError(null)
+        const refresh = () => queryClient.invalidateQueries({ queryKey: serviceQueryKey })
+        try {
+            await (edit ? save(edit, values) : create(values))
+            refresh()
             close()
         } catch (err) {
-            setError(`${err}`)
+            setError(getErrorMessage(err))
+            // The changes made before the refusal stay, and the next attempt has to start
+            // from what the service is now.
+            await refresh()
         }
         setSubmitting(false)
     }
 
     const isProxy = form.values.transport === Transport.PROXY
     const noAddress = form.values.addresses.length === 0
-    const transportIsExternal = form.values.transport === Transport.EXTERNAL
+    const isExternal = form.values.transport === Transport.EXTERNAL
     const hasInterface = form.values.addresses.some(a => isInterfaceName(a.ip_int))
     //: On NFQUEUE the same number means something narrower: how many UDP flows keep what
     //  their Python filters hold. A datagram has no close to observe, so that is the one
@@ -304,9 +305,9 @@ export default function AddEditService({ opened, onClose, edit }: {
         isProxy && form.values.first_byte_timeout > 0
             ? `silent for ${form.values.first_byte_timeout}s is closed`
             : null,
-        transportIsExternal ? "handed to your own proxy" : null,
+        isExternal ? "handed to your own proxy" : null,
         form.values.transport === Transport.NFQUEUE ? "NFQUEUE layer" : null,
-        !isProxy && !transportIsExternal && !form.values.fail_open ? "fail-open off" : null,
+        form.values.transport === Transport.NFQUEUE && !form.values.fail_open ? "fail-open off" : null,
     ].filter(Boolean) as string[]
     // Leaving TLS selected while the layer that can decrypt it is not would send a
     // combination the backend refuses, and the operator would be looking at a protocol
@@ -330,7 +331,6 @@ export default function AddEditService({ opened, onClose, edit }: {
         if (!isProxy && !limitsQueuedFlows && form.values.max_connections !== 0)
             form.setFieldValue('max_connections', 0)
     }, [form.values.transport, form.values.proto])
-    const isExternal = form.values.transport === Transport.EXTERNAL
     //: `http` is the one protocol whose addresses are not all on the same transport, so
     //  it is the one where each of them has to say which it is.
     const isHttp = form.values.proto === L4.HTTP
@@ -350,56 +350,54 @@ export default function AddEditService({ opened, onClose, edit }: {
                 the service before anything else. No paragraph above the list — the badge
                 in each field already says whether it read an address or an interface, and
                 the one sentence about interfaces appears only once one has been typed. */}
-                {<>
-                    <Text size="sm" fw={500} mb={6}>Where clients reach it</Text>
-                    {/* Every address can go, the last one included — starting over is easier
-                    than editing the one left — but a service with none is refused, here and
-                    on submit, rather than created protecting nothing. */}
-                    {noAddress ? <Text size="xs" c="dimmed" mb={6}>
-                        No address yet: a service needs at least one.
-                    </Text> : null}
-                    {isHttp ? <>
-                        {/* A web service is any number of ways in, each an address, a port
-                        and how it is reached. Grouped by that last one, and only the groups
-                        that have something in them: a service on one HTTPS port is one
-                        heading and one row, not three sections with two of them empty. */}
-                        {WEB_KINDS.map(kind => {
-                            const rows = form.values.addresses
-                                .map((a, index) => ({ a, index }))
-                                .filter(({ a }) => edgeUnder(a.edge, L4.HTTP) === kind.edge)
-                            if (rows.length === 0) return null
-                            return <Box key={kind.edge} mb={4}>
-                                <Group gap={8} mb={4}>
-                                    <Text size="xs" fw={600}>{kind.label}</Text>
-                                    <Text size="xs" c="dimmed">{kind.note}</Text>
-                                </Group>
-                                {rows.map(({ index }) =>
-                                    <AddressRow key={index} form={form} index={index}
-                                        proto={form.values.proto} transport={form.values.transport} />)}
-                            </Box>
-                        })}
-                        <Group gap={4}>
-                            <Text size="xs" c="dimmed" mr={4}>Add</Text>
-                            {WEB_KINDS.map(kind =>
-                                <Button key={kind.edge} variant="subtle" size="compact-xs"
-                                    leftSection={<BsPlusLg size={10} />}
-                                    onClick={() => form.insertListItem('addresses', {
-                                        ...emptyAddress(),
-                                        ip_int: form.values.addresses.at(-1)?.ip_int ?? "127.0.0.1",
-                                        port: kind.port, edge: kind.edge,
-                                    })}>
-                                    {kind.label}
-                                </Button>)}
-                        </Group>
-                    </> : <>
-                        {form.values.addresses.map((_, index) =>
-                            <AddressRow key={index} form={form} index={index}
-                                proto={form.values.proto} transport={form.values.transport} />)}
-                        <Button variant="subtle" size="compact-sm" leftSection={<BsPlusLg size={12} />}
-                            onClick={() => form.insertListItem('addresses', emptyAddress())}>
-                            Add another address or interface
-                        </Button>
-                    </>}
+                <Text size="sm" fw={500} mb={6}>Where clients reach it</Text>
+                {/* Every address can go, the last one included — starting over is easier
+                than editing the one left — but a service with none is refused, here and
+                on submit, rather than created protecting nothing. */}
+                {noAddress ? <Text size="xs" c="dimmed" mb={6}>
+                    No address yet: a service needs at least one.
+                </Text> : null}
+                {isHttp ? <>
+                    {/* A web service is any number of ways in, each an address, a port
+                    and how it is reached. Grouped by that last one, and only the groups
+                    that have something in them: a service on one HTTPS port is one
+                    heading and one row, not three sections with two of them empty. */}
+                    {WEB_KINDS.map(kind => {
+                        const rows = form.values.addresses
+                            .map((a, index) => ({ a, index }))
+                            .filter(({ a }) => edgeUnder(a.edge, L4.HTTP) === kind.edge)
+                        if (rows.length === 0) return null
+                        return <Box key={kind.edge} mb={4}>
+                            <Group gap={8} mb={4}>
+                                <Text size="xs" fw={600}>{kind.label}</Text>
+                                <Text size="xs" c="dimmed">{kind.note}</Text>
+                            </Group>
+                            {rows.map(({ index }) =>
+                                <AddressRow key={index} form={form} index={index}
+                                    proto={form.values.proto} transport={form.values.transport} />)}
+                        </Box>
+                    })}
+                    <Group gap={4}>
+                        <Text size="xs" c="dimmed" mr={4}>Add</Text>
+                        {WEB_KINDS.map(kind =>
+                            <Button key={kind.edge} variant="subtle" size="compact-xs"
+                                leftSection={<BsPlusLg size={10} />}
+                                onClick={() => form.insertListItem('addresses', {
+                                    ...emptyAddress(),
+                                    ip_int: form.values.addresses.at(-1)?.ip_int ?? "127.0.0.1",
+                                    port: kind.port, edge: kind.edge,
+                                })}>
+                                {kind.label}
+                            </Button>)}
+                    </Group>
+                </> : <>
+                    {form.values.addresses.map((_, index) =>
+                        <AddressRow key={index} form={form} index={index}
+                            proto={form.values.proto} transport={form.values.transport} />)}
+                    <Button variant="subtle" size="compact-sm" leftSection={<BsPlusLg size={12} />}
+                        onClick={() => form.insertListItem('addresses', emptyAddress())}>
+                        Add another address or interface
+                    </Button>
                     {hasInterface && !isExternal ? <Text size="xs" c="dimmed" mt={4}>
                         An interface protects whatever address that link carries now, and
                         everyone else's traffic crossing it too.
@@ -467,86 +465,82 @@ export default function AddEditService({ opened, onClose, edit }: {
                 descriptors are what a limit counts. Fail-open is NFQUEUE's: it hands the
                 kernel a verdict on packets already in flight, and what it can run out of
                 is queue. The hand-off layer runs nothing of ours, so it has neither. */}
-                <>
-                    {/* A line of text, not a box: it is the part of the form most
-                    services never open, and drawn as a bordered panel with a bold title it
-                    competed with the questions everybody does answer. */}
-                    <UnstyledButton onClick={() => setAdvancedOpen(o => !o)}>
-                        <Group gap={6} wrap="nowrap">
-                            {advancedOpen ? <TbChevronDown size={14} color="var(--fg-text-muted)" />
-                                : <TbChevronRight size={14} color="var(--fg-text-muted)" />}
-                            <Text size="sm" c="dimmed">Advanced settings</Text>
-                            <Text size="xs" c="dimmed" style={{ opacity: changed.length ? 1 : 0.7 }}>
-                                · {changed.length > 0 ? changed.join(" · ") : "all at their defaults"}
-                            </Text>
-                        </Group>
-                    </UnstyledButton>
-                    <Collapse expanded={advancedOpen}>
-                        <Box mt="sm" pl="md" style={{ borderLeft: '1px solid var(--fg-border)' }}>
-                                {/* First, because every setting under it depends on it. An
-                                encrypted service has one answer, so it is said instead. */}
-                                {isEncrypted
-                                    ? <Text size="xs" c="dimmed" mb="sm">
-                                        Intercepted by the <b>proxy</b>, the only layer that can
-                                        decrypt.
-                                    </Text>
-                                    : <Box mb="sm">
-                                        <LayerChoice value={form.values.transport} proto={form.values.proto}
-                                            onChange={v => form.setFieldValue('transport', v)} />
-                                    </Box>}
-                                {isExternal ? null : isProxy ? <>
+                {/* A line of text, not a box: it is the part of the form most
+                services never open, and drawn as a bordered panel with a bold title it
+                competed with the questions everybody does answer. */}
+                <UnstyledButton onClick={() => setAdvancedOpen(o => !o)}>
+                    <Group gap={6} wrap="nowrap">
+                        {advancedOpen ? <TbChevronDown size={14} color="var(--fg-text-muted)" />
+                            : <TbChevronRight size={14} color="var(--fg-text-muted)" />}
+                        <Text size="sm" c="dimmed">Advanced settings</Text>
+                        <Text size="xs" c="dimmed" style={{ opacity: changed.length ? 1 : 0.7 }}>
+                            · {changed.length > 0 ? changed.join(" · ") : "all at their defaults"}
+                        </Text>
+                    </Group>
+                </UnstyledButton>
+                <Collapse expanded={advancedOpen}>
+                    <Box mt="sm" pl="md" style={{ borderLeft: '1px solid var(--fg-border)' }}>
+                            {/* First, because every setting under it depends on it. An
+                            encrypted service has one answer, so it is said instead. */}
+                            {isEncrypted
+                                ? <Text size="xs" c="dimmed" mb="sm">
+                                    Intercepted by the <b>proxy</b>, the only layer that can
+                                    decrypt.
+                                </Text>
+                                : <Box mb="sm">
+                                    <LayerChoice value={form.values.transport} proto={form.values.proto}
+                                        onChange={v => form.setFieldValue('transport', v)} />
+                                </Box>}
+                            {isExternal ? null : isProxy ? <>
+                                <NumberInput
+                                    label="Most connections at once"
+                                    description={form.values.max_connections > 0
+                                        ? "Counted across TCP connections and UDP flows together — they spend the same descriptors."
+                                        : "0 means no limit. Without one, connections that are opened and then say nothing can exhaust firegex and take every other service down with this one."}
+                                    min={0} step={64} allowDecimal={false}
+                                    {...form.getInputProps('max_connections')}
+                                />
+                                <Space h="sm" />
+                                <NumberInput
+                                    label="Close a connection that says nothing, after"
+                                    suffix=" s"
+                                    description={form.values.first_byte_timeout > 0
+                                        ? "Until the first byte only, in either direction — a service that greets its client satisfies it too. Once a connection has spoken it is never closed for going quiet."
+                                        : "0 means never. This is what a limit alone cannot do: a connection opened and left silent holds a descriptor here and one on your service, having asked for nothing."}
+                                    min={0} step={5} allowDecimal={false}
+                                    {...form.getInputProps('first_byte_timeout')}
+                                />
+                                {form.values.max_connections > 0 ? <>
+                                    <Space h="sm" />
+                                    <Switch
+                                        label="Forward what does not fit, unfiltered"
+                                        description={form.values.over_limit_forwards
+                                            ? "The service stays reachable past the limit, and that traffic reaches it with nothing having looked at it."
+                                            : "Off: what does not fit is refused. Nothing reaches the service unexamined, and clients are turned away while the limit holds."}
+                                        {...form.getInputProps('over_limit_forwards', { type: 'checkbox' })}
+                                    />
+                                </> : null}
+                            </> : <>
+                                <Switch
+                                    label="Keep forwarding if the filter stops answering"
+                                    description="The kernel's fail-open backstop. Turning it off means traffic stops when the filter does."
+                                    {...form.getInputProps('fail_open', { type: 'checkbox' })}
+                                />
+                                {limitsQueuedFlows ? <>
+                                    <Space h="sm" />
                                     <NumberInput
-                                        label="Most connections at once"
+                                        label="Most UDP flows at once"
                                         description={form.values.max_connections > 0
-                                            ? "Counted across TCP connections and UDP flows together — they spend the same descriptors."
-                                            : "0 means no limit. Without one, connections that are opened and then say nothing can exhaust firegex and take every other service down with this one."}
+                                            ? "Past it, the flow quiet the longest loses what its Python filters were keeping, and starts over."
+                                            : "0 means no limit: a flow keeps its Python filters' state until it has been quiet for a minute."}
                                         min={0} step={64} allowDecimal={false}
                                         {...form.getInputProps('max_connections')}
                                     />
-                                    <Space h="sm" />
-                                    <NumberInput
-                                        label="Close a connection that says nothing, after"
-                                        suffix=" s"
-                                        description={form.values.first_byte_timeout > 0
-                                            ? "Until the first byte only, in either direction — a service that greets its client satisfies it too. Once a connection has spoken it is never closed for going quiet."
-                                            : "0 means never. This is what a limit alone cannot do: a connection opened and left silent holds a descriptor here and one on your service, having asked for nothing."}
-                                        min={0} step={5} allowDecimal={false}
-                                        {...form.getInputProps('first_byte_timeout')}
-                                    />
-                                    {form.values.max_connections > 0 ? <>
-                                        <Space h="sm" />
-                                        <Switch
-                                            label="Forward what does not fit, unfiltered"
-                                            description={form.values.over_limit_forwards
-                                                ? "The service stays reachable past the limit, and that traffic reaches it with nothing having looked at it."
-                                                : "Off: what does not fit is refused. Nothing reaches the service unexamined, and clients are turned away while the limit holds."}
-                                            {...form.getInputProps('over_limit_forwards', { type: 'checkbox' })}
-                                        />
-                                    </> : null}
-                                </> : <>
-                                    <Switch
-                                        label="Keep forwarding if the filter stops answering"
-                                        description="The kernel's fail-open backstop. Turning it off means traffic stops when the filter does."
-                                        {...form.getInputProps('fail_open', { type: 'checkbox' })}
-                                    />
-                                    {limitsQueuedFlows ? <>
-                                        <Space h="sm" />
-                                        <NumberInput
-                                            label="Most UDP flows at once"
-                                            description={form.values.max_connections > 0
-                                                ? "Past it, the flow quiet the longest loses what its Python filters were keeping, and starts over."
-                                                : "0 means no limit: a flow keeps its Python filters' state until it has been quiet for a minute."}
-                                            min={0} step={64} allowDecimal={false}
-                                            {...form.getInputProps('max_connections')}
-                                        />
-                                    </> : null}
-                                </>}
-                        </Box>
-                    </Collapse>
-                    <Space h="md" />
-                </>
-
-
+                                </> : null}
+                            </>}
+                    </Box>
+                </Collapse>
+                <Space h="md" />
 
                 {edit ?
                     <Alert color="blue" mt="md">

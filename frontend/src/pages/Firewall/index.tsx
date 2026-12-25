@@ -1,27 +1,26 @@
-import { ActionIcon, Box, Button, Card, Group, LoadingOverlay, SegmentedControl, Space, Stack, Switch, Text, TextInput, Title, Tooltip, useMantineTheme } from "@mantine/core"
+import { ActionIcon, Box, Button, Card, Group, LoadingOverlay, rem, SegmentedControl, Space, Stack, Switch, Text, TextInput, Title, Tooltip, useMantineTheme } from "@mantine/core"
+import { DragDropContext, Draggable, Droppable } from '@hello-pangea/dnd';
+import { useListState, useMediaQuery } from '@mantine/hooks';
+import { useQueryClient } from "@tanstack/react-query";
 import { useEffect, useState } from "react";
 import { BsPlusLg, BsTrashFill } from "react-icons/bs"
-import { rem } from '@mantine/core';
-import { ActionType, Protocol, Rule, RuleMode, Table as NFTables, firewall, firewallRulesQuery } from "../../components/Firewall/utils";
-import { errorNotify, getErrorMessage, isMediumScreen, makeid, okNotify } from "../../js/utils";
-import { useListState, useMediaQuery } from '@mantine/hooks';
-import { DragDropContext, Droppable, Draggable } from '@hello-pangea/dnd';
-import { TbGripVertical, TbReload } from "react-icons/tb";
-import { useQueryClient } from "@tanstack/react-query";
-import { TiTick } from "react-icons/ti";
-import YesNoModal from "../../components/YesNoModal";
-import { PortRangeInput } from "../../components/PortInput";
-import { InterfaceInput } from "../../components/InterfaceInput";
-import { ActionTypeSelector } from "../../components/Firewall/ActionTypeSelector";
-import { ProtocolSelector } from "../../components/Firewall/ProtocolSelector";
-import { ModeSelector } from "../../components/Firewall/ModeSelector";
-import { OnOffButton } from "../../components/OnOffButton";
-import { LuArrowBigRightDash } from "react-icons/lu"
 import { ImCheckmark, ImCross } from "react-icons/im";
 import { IoSettingsSharp } from "react-icons/io5";
-import { SettingsModal } from "./SettingsModal";
+import { LuArrowBigRightDash } from "react-icons/lu"
+import { TbGripVertical, TbReload } from "react-icons/tb";
+import { TiTick } from "react-icons/ti";
 import { DocsButton } from "../../components/DocsButton";
+import { ActionTypeSelector } from "../../components/Firewall/ActionTypeSelector";
+import { ModeSelector } from "../../components/Firewall/ModeSelector";
+import { ProtocolSelector } from "../../components/Firewall/ProtocolSelector";
+import { ActionType, Protocol, Rule, RuleInfo, RuleMode, Table as NFTables, firewall, firewallRulesQuery } from "../../components/Firewall/utils";
+import { InterfaceInput } from "../../components/InterfaceInput";
+import { OnOffButton } from "../../components/OnOffButton";
+import { PortRangeInput } from "../../components/PortInput";
 import { Chip } from "../../components/Shell/ui";
+import YesNoModal from "../../components/YesNoModal";
+import { errorNotify, getErrorMessage, makeid, okNotify } from "../../js/utils";
+import { SettingsModal } from "./SettingsModal";
 
 const customInt = [
   { value: "0.0.0.0/0", netint: "ANY IPv4", label: "0.0.0.0/0" },
@@ -45,87 +44,86 @@ const parsePortRange = (v: string): [number, number] => {
   return [p0 ?? 1, p1 ?? 65535]
 }
 
-function FirewallRuleRow({
-  item,
-  index,
-  visibleIndex,
-  isMedium,
-  onRemove,
-  onUpdate,
-}: {
-  item: Rule & { rule_id: string },
-  index: number,
-  visibleIndex: number,
-  isMedium: boolean,
-  onRemove: (index: number) => void,
-  onUpdate: () => void,
-}) {
-  const theme = useMantineTheme();
-  const srcFrom = normalizePortFrom(item.port_src_from)
-  const srcTo = normalizePortTo(item.port_src_to)
-  const dstFrom = normalizePortFrom(item.port_dst_from)
-  const dstTo = normalizePortTo(item.port_dst_to)
+/** A rule as this page holds it: `rule_id` is the page's own, for React and the drag. */
+type EditedRule = Rule & { rule_id: string }
 
-  const [srcPortEnabled, setSrcPortEnabled] = useState(srcFrom != 1 || srcTo != 65535)
-  const [dstPortEnabled, setDstPortEnabled] = useState(dstFrom != 1 || dstTo != 65535)
-  const [srcPortValue, setSrcPortValue] = useState(formatPortRange(srcFrom, srcTo))
-  const [dstPortValue, setDstPortValue] = useState(formatPortRange(dstFrom, dstTo))
+const editable = (rule: Rule): EditedRule => ({
+  rule_id: makeid(30),
+  ...rule,
+  port_src_from: normalizePortFrom(rule.port_src_from),
+  port_src_to: normalizePortTo(rule.port_src_to),
+  port_dst_from: normalizePortFrom(rule.port_dst_from),
+  port_dst_to: normalizePortTo(rule.port_dst_to),
+})
+
+const stored = ({ rule_id, ...rule }: EditedRule): Rule => rule
+
+/** One end of a rule: the address it is about and, where the protocol has them, its ports. */
+function RuleEnd({ rule, end, onUpdate, placeholder }: {
+  rule: EditedRule,
+  end: "src" | "dst",
+  onUpdate: (patch: Partial<Rule>) => void,
+  placeholder: string,
+}) {
+  const address = rule[end]
+  const from = normalizePortFrom(rule[`port_${end}_from`])
+  const to = normalizePortTo(rule[`port_${end}_to`])
+  const portless = rule.proto === Protocol.ANY
+
+  const [enabled, setEnabled] = useState(from !== 1 || to !== 65535)
+  const [text, setText] = useState(formatPortRange(from, to))
+
+  const setPorts = ([from, to]: [number, number]) =>
+    onUpdate({ [`port_${end}_from`]: from, [`port_${end}_to`]: to })
 
   // Re-synced only when the text no longer says what the rule holds (a reorder, a
   // reload). Rewriting it on every keystroke erased the `-` of a range being typed, and
   // turned the port off the moment the field was cleared.
   useEffect(() => {
-    const sf = normalizePortFrom(item.port_src_from)
-    const st = normalizePortTo(item.port_src_to)
-    const [cf, ct] = parsePortRange(srcPortValue)
-    if (cf === sf && ct === st) return
-    setSrcPortEnabled(sf != 1 || st != 65535)
-    setSrcPortValue(formatPortRange(sf, st))
-  }, [item.rule_id, item.port_src_from, item.port_src_to])
-  useEffect(() => {
-    const df = normalizePortFrom(item.port_dst_from)
-    const dt = normalizePortTo(item.port_dst_to)
-    const [cf, ct] = parsePortRange(dstPortValue)
-    if (cf === df && ct === dt) return
-    setDstPortEnabled(df != 1 || dt != 65535)
-    setDstPortValue(formatPortRange(df, dt))
-  }, [item.rule_id, item.port_dst_from, item.port_dst_to])
+    const [typedFrom, typedTo] = parsePortRange(text)
+    if (typedFrom === from && typedTo === to) return
+    setEnabled(from !== 1 || to !== 65535)
+    setText(formatPortRange(from, to))
+  }, [rule.rule_id, from, to])
 
-  const src_custom_int = customInt.map(v => v.value).includes(item.src) ? [] : [{ value: item.src, netint: "SELECTED", label: item.src }]
-  const dst_custom_int = customInt.map(v => v.value).includes(item.dst) ? [] : [{ value: item.dst, netint: "SELECTED", label: item.dst }]
+  const presets = customInt.some(v => v.value === address)
+    ? customInt : [{ value: address, netint: "SELECTED", label: address }, ...customInt]
 
-  const port_range_setter = (rule: Rule, v: string, { src = false, dst = false }: { src?: boolean, dst?: boolean }) => {
-    const [from, to] = parsePortRange(v)
-    if (src) {
-      rule.port_src_from = from
-      rule.port_src_to = to
-      setSrcPortValue(v)
-    }
-    if (dst) {
-      rule.port_dst_from = from
-      rule.port_dst_to = to
-      setDstPortValue(v)
-    }
-    onUpdate()
-  }
+  return <>
+    <InterfaceInput
+      initialCustomInterfaces={presets}
+      value={address}
+      onChange={v => onUpdate({ [end]: v ?? "" })}
+      placeholder={placeholder}
+      includeInterfaceNames
+    />
+    <Group gap="xs" wrap="nowrap">
+      <OnOffButton value={enabled} onClick={() => {
+        setEnabled(!enabled)
+        setPorts(enabled ? [1, 65535] : parsePortRange(text))
+      }} size="lg" disabled={portless} variant="light" />
+      <PortRangeInput
+        value={text}
+        onChange={v => {
+          setText(v.target.value)
+          setPorts(parsePortRange(v.target.value))
+        }}
+        disabled={!enabled || portless}
+        error={enabled && !portless && !text}
+        style={{ flex: 1 }}
+      />
+    </Group>
+  </>
+}
 
-  const ip_setter = (rule: Rule, v: string | null, { src = false, dst = false }: { src?: boolean, dst?: boolean }) => {
-    const values = v ? v : ""
-    if (src) {
-      rule.src = values
-    }
-    if (dst) {
-      rule.dst = values
-    }
-    onUpdate()
-  }
-
-  const proto_any = item.proto == Protocol.ANY
-  const disabletab = {
-    port_box: proto_any,
-    src_port: !srcPortEnabled || proto_any,
-    dst_port: !dstPortEnabled || proto_any
-  }
+function FirewallRuleRow({ item, visibleIndex, isMedium, onRemove, onUpdate }: {
+  item: EditedRule,
+  visibleIndex: number,
+  isMedium: boolean,
+  onRemove: () => void,
+  onUpdate: (patch: Partial<Rule>) => void,
+}) {
+  const theme = useMantineTheme();
 
   return (
     <Draggable index={visibleIndex} draggableId={item.rule_id}>
@@ -156,10 +154,7 @@ function FirewallRuleRow({
               <Group wrap="nowrap" gap="sm">
                 <Switch
                   checked={item.active}
-                  onChange={() => {
-                    item.active = !item.active
-                    onUpdate()
-                  }}
+                  onChange={() => onUpdate({ active: !item.active })}
                   color="teal"
                   size="lg"
                   thumbIcon={
@@ -176,39 +171,13 @@ function FirewallRuleRow({
                     )
                   }
                 />
-                <ActionIcon color="red" onClick={() => onRemove(index)} size="lg" radius="md" variant="filled"><BsTrashFill size={18} /></ActionIcon>
-                <TextInput value={item.name} onChange={(v) => { item.name = v.target.value; onUpdate() }} style={{ flex: 1 }} />
+                <ActionIcon color="red" onClick={onRemove} size="lg" radius="md" variant="filled"><BsTrashFill size={18} /></ActionIcon>
+                <TextInput value={item.name} onChange={(v) => onUpdate({ name: v.target.value })} style={{ flex: 1 }} />
               </Group>
 
               <Group wrap={isMedium ? "nowrap" : "wrap"} align="flex-start" gap="md">
                 <Stack gap="xs" style={{ flex: 1, minWidth: isMedium ? 0 : "100%" }}>
-                  <InterfaceInput
-                    initialCustomInterfaces={[...src_custom_int, ...customInt]}
-                    value={item.src}
-                    onChange={v => ip_setter(item, v, { src: true })}
-                    placeholder="Any source"
-                    includeInterfaceNames
-                  />
-                  <Group gap="xs" wrap="nowrap">
-                    <OnOffButton value={srcPortEnabled} onClick={() => {
-                      const value = !srcPortEnabled
-                      setSrcPortEnabled(value)
-                      if (!value) {
-                        item.port_src_from = 1
-                        item.port_src_to = 65535
-                        onUpdate()
-                      } else {
-                        port_range_setter(item, srcPortValue, { src: true })
-                      }
-                    }} size="lg" disabled={disabletab.port_box} variant="light" />
-                    <PortRangeInput
-                      onChange={v => port_range_setter(item, v.target.value, { src: true })}
-                      value={srcPortValue}
-                      disabled={disabletab.src_port}
-                      error={!disabletab.src_port && !srcPortValue}
-                      style={{ flex: 1 }}
-                    />
-                  </Group>
+                  <RuleEnd rule={item} end="src" onUpdate={onUpdate} placeholder="Any source" />
                 </Stack>
 
                 <Box style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', alignSelf: isMedium ? 'stretch' : 'center', padding: isMedium ? '28px 0 0' : '4px 0' }}>
@@ -216,65 +185,31 @@ function FirewallRuleRow({
                 </Box>
 
                 <Stack gap="xs" style={{ flex: 1, minWidth: isMedium ? 0 : "100%" }}>
-                  <InterfaceInput
-                    initialCustomInterfaces={[...dst_custom_int, ...customInt]}
-                    // Controlled, like the source beside it: uncontrolled, the box kept
-                    // whatever it was first rendered with, so a rule reordered or reset
-                    // under it went on showing the old destination.
-                    value={item.dst}
-                    onChange={v => ip_setter(item, v, { dst: true })}
-                    placeholder="Any destination"
-                    includeInterfaceNames
-                  />
-                  <Group gap="xs" wrap="nowrap">
-                    <OnOffButton value={dstPortEnabled} onClick={() => {
-                      const value = !dstPortEnabled
-                      setDstPortEnabled(value)
-                      if (!value) {
-                        item.port_dst_from = 1
-                        item.port_dst_to = 65535
-                        onUpdate()
-                      } else {
-                        port_range_setter(item, dstPortValue, { dst: true })
-                      }
-                    }} size="lg" disabled={disabletab.port_box} variant="light" />
-                    <PortRangeInput
-                      onChange={v => port_range_setter(item, v.target.value, { dst: true })}
-                      value={dstPortValue}
-                      disabled={disabletab.dst_port}
-                      error={!disabletab.dst_port && !dstPortValue}
-                      style={{ flex: 1 }}
-                    />
-                  </Group>
+                  <RuleEnd rule={item} end="dst" onUpdate={onUpdate} placeholder="Any destination" />
                 </Stack>
               </Group>
 
               <Group gap="xs" wrap="wrap">
                 <ModeSelector
                   value={item.mode}
-                  onChange={(value) => { item.mode = value as RuleMode; onUpdate() }}
+                  onChange={(value) => onUpdate({ mode: value as RuleMode })}
                   style={{ flexGrow: 1, minWidth: rem(160) }}
                   table={item.table}
                 />
                 <ProtocolSelector
                   value={item.proto}
-                  onChange={(value) => {
-                    item.proto = value as Protocol
-                    if (item.proto === Protocol.ANY) {
-                      item.port_src_from = 1
-                      item.port_src_to = 65535
-                      item.port_dst_from = 1
-                      item.port_dst_to = 65535
-                      setSrcPortEnabled(false)
-                      setDstPortEnabled(false)
-                    }
-                    onUpdate()
-                  }}
+                  onChange={(value) => onUpdate({
+                    proto: value as Protocol,
+                    // A protocol without ports: whatever was set would be stored and never read.
+                    ...(value === Protocol.ANY
+                      ? { port_src_from: 1, port_src_to: 65535, port_dst_from: 1, port_dst_to: 65535 }
+                      : {}),
+                  })}
                   style={{ flexGrow: 1, minWidth: rem(160) }}
                 />
                 <ActionTypeSelector
                   value={item.action}
-                  onChange={(value) => { item.action = value as ActionType; onUpdate() }}
+                  onChange={(value) => onUpdate({ action: value as ActionType })}
                   style={{ flexGrow: 1, minWidth: rem(160) }}
                 />
               </Group>
@@ -291,88 +226,94 @@ export const Firewall = () => {
   const [currentPolicy, setCurrentPolicy] = useState<ActionType>(ActionType.ACCEPT)
   const queryClient = useQueryClient()
   const rules = firewallRulesQuery()
-  const [state, handlers] = useListState<Rule & { rule_id: string }>([]);
+  const [state, handlers] = useListState<EditedRule>([]);
   const [enableFwModal, setEnableFwModal] = useState(false)
   const [applyChangeModal, setApplyChangeModal] = useState(false)
   const [settingsModal, setSettingsModal] = useState(false)
+  const [selectedTab, setSelectedTab] = useState<NFTables>(NFTables.FILTER)
   const isMedium = useMediaQuery(`(min-width: 950px)`) ?? true
-
-  const [updateMevalueinternal, internalUpdateme] = useState(false)
-  const updateMe = () => {
-    internalUpdateme(!updateMevalueinternal)
-  }
 
   useEffect(() => {
     if (rules.isError)
       errorNotify("Firewall Update failed!", getErrorMessage(rules.error))
   }, [rules.isError])
 
+  /** Put what the server holds in the page, over whatever was being edited. */
+  const load = (info: RuleInfo) => {
+    setCurrentPolicy(info.policy)
+    handlers.setState(info.rules.map(editable))
+  }
+
+  // Only when what is stored changed. Every fetch used to do it — enabling the firewall
+  // or saving its settings is enough for one, from any browser — and took the edits not
+  // applied yet with it. A fetch that finds the same rules hands back the same object.
   useEffect(() => {
-    if (!rules.isLoading && rules.isFetched && !rules.isFetching) {
-      setCurrentPolicy(rules.data?.policy ?? ActionType.ACCEPT)
-      handlers.setState(JSON.parse(JSON.stringify((rules.data?.rules ?? []).map(v => ({
-        rule_id: makeid(30),
-        ...v,
-        port_src_from: normalizePortFrom(v.port_src_from),
-        port_src_to: normalizePortTo(v.port_src_to),
-        port_dst_from: normalizePortFrom(v.port_dst_from),
-        port_dst_to: normalizePortTo(v.port_dst_to),
-      })))))
+    if (rules.data) load(rules.data)
+  }, [rules.data?.rules, rules.data?.policy])
+
+  const refresh = () => queryClient.invalidateQueries({ queryKey: ["firewall"] })
+  const reload = () => rules.refetch().then(({ data }) => { if (data) load(data) })
+
+  // Without them there is nothing to edit: an empty page looked like an empty firewall,
+  // and applying it would have made it one.
+  if (!rules.data) return rules.isError
+    ? <Stack align="center" py="xl">
+      <Text c="dimmed">The firewall rules could not be loaded.</Text>
+      <Button variant="default" leftSection={<TbReload size={16} />} loading={rules.isFetching} onClick={refresh}>Try again</Button>
+    </Stack>
+    : <LoadingOverlay visible />
+
+  const fwEnabled = rules.data.enabled
+  const blocksByDefault = currentPolicy !== ActionType.ACCEPT
+  const valuesChanged = rules.data.policy !== currentPolicy
+    || JSON.stringify(rules.data.rules) !== JSON.stringify(state.map(stored))
+
+  /** One change, and what to say about it. Resolves to whether it went through. */
+  const run = async (what: () => Promise<unknown>, failure: string, success: [string, string]) => {
+    try {
+      await what()
+    } catch (e) {
+      errorNotify(failure, getErrorMessage(e))
+      return false
     }
-  }, [rules.isFetched, rules.isLoading, rules.isFetching])
-
-  const fwEnabled = rules.data?.enabled ?? false
-  const valuesChanged = JSON.stringify(rules.data?.rules) != JSON.stringify(state.map(v => {
-    const { rule_id, ...rest } = v
-    return rest
-  })) || rules.data?.policy != currentPolicy
-  const [selectedTab, setSelectedTab] = useState<NFTables>(NFTables.FILTER)
-
-
-  const enableFirewall = () => {
-    if (valuesChanged) {
-      applyChangesRaw().then((ok) => {
-        if (ok) enableFirewallRaw()
-      })
-    } else {
-      enableFirewallRaw()
-    }
+    okNotify(...success)
+    refresh()
+    return true
   }
 
-  const enableFirewallRaw = () => {
-    return firewall.enable()
-      .then(() => okNotify("Firewall enabled", "The firewall has been enabled"))
-      .catch((e) => errorNotify("Firewall enable failed!", getErrorMessage(e)))
+  const applyRules = async () => {
+    const applied = await run(
+      () => firewall.ruleset({ rules: state.map(stored), policy: currentPolicy }),
+      "Firewall rules apply failed!", ["Firewall rules applied", "The firewall rules have been applied"])
+    // As they were stored: `10.0.0.1` comes back as `10.0.0.1/32`, and left as typed it
+    // would go on counting as a change nobody has applied.
+    if (applied) await reload()
+    return applied
   }
 
-  const disableFirewallRaw = () => {
-    return firewall.disable()
-      .then(() => okNotify("Firewall disabled", "The firewall has been disabled"))
-      .catch((e) => errorNotify("Firewall disable failed!", getErrorMessage(e)))
+  const enableFirewall = async () => {
+    if (valuesChanged && !await applyRules()) return
+    await run(firewall.enable, "Firewall enable failed!", ["Firewall enabled", "The firewall has been enabled"])
   }
 
   const switchState = () => {
     if (fwEnabled)
-      disableFirewallRaw()
+      run(firewall.disable, "Firewall disable failed!", ["Firewall disabled", "The firewall has been disabled"])
+    else if (blocksByDefault || valuesChanged)
+      setEnableFwModal(true)
     else
-      if ([ActionType.REJECT, ActionType.DROP].includes(currentPolicy) || valuesChanged) {
-        setEnableFwModal(true)
-      } else {
-        enableFirewall()
-      }
+      enableFirewall()
   }
 
   const applyChanges = () => {
-    if (fwEnabled && rules.data?.policy == ActionType.ACCEPT && [ActionType.REJECT, ActionType.DROP].includes(currentPolicy)) {
+    if (fwEnabled && rules.data.policy === ActionType.ACCEPT && blocksByDefault)
       setApplyChangeModal(true)
-    } else {
-      applyChangesRaw()
-    }
+    else
+      applyRules()
   }
 
   const emptyRuleAdd = () => {
-    handlers.insert(0, {
-      rule_id: makeid(30),
+    handlers.insert(0, editable({
       active: true,
       name: "Rule name",
       proto: Protocol.TCP,
@@ -385,69 +326,41 @@ export const Firewall = () => {
       action: ActionType.ACCEPT,
       mode: RuleMode.IN,
       table: selectedTab
-    })
+    }))
   }
-
-  const parseRules = () => {
-    return state
-  }
-
-  const applyChangesRaw = async (): Promise<boolean> => {
-    const parsedRules = parseRules()
-    if (parsedRules === undefined) {
-      errorNotify("Firewall rules apply failed!", "The firewall rules are not valid")
-      return false
-    }
-    try {
-      await firewall.ruleset({ rules: state, policy: currentPolicy })
-      okNotify("Firewall rules applied", "The firewall rules has been applied")
-      return true
-    } catch (e) {
-      errorNotify("Firewall rules apply failed!", getErrorMessage(e))
-      return false
-    }
-  }
-
-
 
   // Draggable indexes must be contiguous inside a Droppable, so the visible rules are
   // re-indexed for the tab while keeping their position in `state` for the actual edits.
   const visibleRules = state
     .map((item, index) => ({ item, index }))
-    .filter(({ item }) => item.table == selectedTab)
+    .filter(({ item }) => item.table === selectedTab)
 
   const items = visibleRules.map(({ item, index }, visibleIndex) => (
     <FirewallRuleRow
       key={item.rule_id}
       item={item}
-      index={index}
       visibleIndex={visibleIndex}
       isMedium={isMedium}
-      onRemove={(idx) => handlers.remove(idx)}
-      onUpdate={updateMe}
+      onRemove={() => handlers.remove(index)}
+      onUpdate={patch => handlers.setItem(index, { ...item, ...patch })}
     />
   ));
 
-
-  const ruleCount = rules.data?.rules.length ?? 0
-  const policyTone = currentPolicy === ActionType.ACCEPT ? "ok" : "danger"
-
   return <>
-    <LoadingOverlay visible={rules.isLoading} />
     <div className="fg-page-head">
       <h1 className="fg-page-title">Firewall</h1>
-      <Chip tone={fwEnabled ? policyTone : "muted"} label="Status">
-        {fwEnabled ? `enabled · ${rules.data?.policy ?? currentPolicy}` : "off"}
+      <Chip tone={!fwEnabled ? "muted" : rules.data.policy === ActionType.ACCEPT ? "ok" : "danger"} label="Status">
+        {fwEnabled ? `enabled · ${rules.data.policy}` : "off"}
       </Chip>
-      <Chip label="Rules" tooltip="Saved rules, both tables">{ruleCount}</Chip>
+      <Chip label="Rules" tooltip="Saved rules, both tables">{rules.data.rules.length}</Chip>
       {valuesChanged
         ? <Chip tone="warn" label="Changes" tooltip="Edits not applied yet">not applied</Chip>
         : null}
       <span className="flex-spacer" />
       <Group gap="xs" wrap="nowrap">
-        <Tooltip label="Refresh">
+        <Tooltip label={valuesChanged ? "Refresh, dropping the edits not applied" : "Refresh"}>
           <ActionIcon variant="default" size="lg" aria-label="Refresh" loading={rules.isFetching}
-            onClick={() => queryClient.invalidateQueries({ queryKey: ["firewall"] })}>
+            onClick={reload}>
             <TbReload size={16} />
           </ActionIcon>
         </Tooltip>
@@ -475,7 +388,7 @@ export const Firewall = () => {
       <Group gap="xs" wrap="nowrap">
         <Text size="sm" c="dimmed">Table</Text>
         <SegmentedControl size="xs" value={selectedTab}
-          onChange={(v) => setSelectedTab(v == NFTables.MANGLE ? NFTables.MANGLE : NFTables.FILTER)}
+          onChange={(v) => setSelectedTab(v as NFTables)}
           data={[{ value: NFTables.FILTER, label: "Filter" }, { value: NFTables.MANGLE, label: "Mangle" }]} />
       </Group>
       <span className="flex-spacer" />
@@ -522,15 +435,10 @@ export const Firewall = () => {
       title='Are you sure to apply the changes to the firewall?'
       description={`If there is a malconfiguration you can lose the access to your server! ⚠️`}
       onClose={() => setApplyChangeModal(false)}
-      action={applyChangesRaw}
+      action={applyRules}
       opened={applyChangeModal}
     />
 
-    <SettingsModal
-      opened={settingsModal}
-      onClose={() => setSettingsModal(false)}
-    />
-
-
+    <SettingsModal opened={settingsModal} onClose={() => setSettingsModal(false)} />
   </>
 }

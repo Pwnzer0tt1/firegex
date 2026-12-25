@@ -14,7 +14,6 @@ class Rule:
         self.action = action
         self.input_mode = mode == "in"
         self.output_mode = mode == "out"
-        self.forward_mode = mode == "forward"
         self.table = table
     
     @classmethod
@@ -22,15 +21,15 @@ class Rule:
         return cls(**var)
 
 class Protocol(str, Enum):
-    TCP = "tcp",
-    UDP = "udp",
-    BOTH = "both",
+    TCP = "tcp"
+    UDP = "udp"
+    BOTH = "both"
     ANY = "any"
     
     
 class Mode(str, Enum):
-    IN = "in",
-    OUT = "out",
+    IN = "in"
+    OUT = "out"
     FORWARD = "forward"
     
 class Table(str, Enum):
@@ -38,8 +37,8 @@ class Table(str, Enum):
     MANGLE = "mangle"
 
 class Action(str, Enum):
-    ACCEPT = "accept",
-    DROP = "drop",
+    ACCEPT = "accept"
+    DROP = "drop"
     REJECT = "reject"
     
 class RuleModel(BaseModel):
@@ -64,9 +63,6 @@ class RuleInfo(BaseModel):
     rules: list[RuleModel]
     policy: Action
     enabled: bool
-
-class RenameForm(BaseModel):
-    name:str
 
 class FirewallSettings(BaseModel):
     keep_rules: bool

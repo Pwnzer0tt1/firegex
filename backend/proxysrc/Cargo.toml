@@ -2,7 +2,7 @@
 name = "fgex-proxy"
 version = "0.1.0"
 edition = "2021"
-description = "Proxy datapath engine for firegex (fail-open spike)"
+description = "Proxy datapath engine for firegex"
 license = "AGPL-3.0-or-later"
 
 [dependencies]
@@ -54,19 +54,10 @@ http = "1"
 [dev-dependencies]
 # Test certificates are generated, never committed.
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring", "pem"] }
-# The QUIC tests stand a real client and a real service either side of the relay: the
-# same crates the engine links, so what they prove is what will run.
-quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
-# And a real HTTP/3 service and client either side of it, for the same reason.
-h3 = "0.0.8"
-h3-quinn = "0.0.10"
-# The same, for HTTP/2: the tests stand a real h2 client and a real h2 service either
-# side of the proxy, so what they prove is what will run.
-h2 = "0.4"
-tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
-bytes = "1"
-http = "1"
+# A paused clock, for what only happens after a minute. The clients and services the tests
+# stand either side of the engine come from the crates it links itself, above: what they
+# prove is what will run.
+tokio = { version = "1", features = ["test-util"] }
 
 # Catching a panicking filter is what keeps the datapath alive, so the binary
 # must unwind rather than abort. This is not a tuning knob, it is load-bearing.

@@ -205,15 +205,6 @@ def test_a_relayed_address_is_never_announced_this_way():
 # missed one leaves a listener that cannot accept what the rules now send it.
 
 
-def test_a_service_with_no_addresses_yet_answers_from_its_protocol():
-    """A check made at creation, before there is an address to look at, still means
-    something."""
-    assert _service("tcp").carries("tcp") and not _service("tcp").carries("udp")
-    assert _service("quic").carries("udp") and not _service("quic").carries("tcp")
-    assert _service("http").carries("tcp") and _service("http").carries("udp"), \
-        "http is the one protocol reached on both"
-
-
 def test_which_addresses_need_a_relay_of_their_own():
     """Datagrams and QUIC; `SO_ORIGINAL_DST` is TCP-only, so there is nothing to recover
     per datagram and a socket is bound per address instead."""

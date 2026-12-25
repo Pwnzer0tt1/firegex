@@ -14,7 +14,8 @@ use std::io::Write;
 use std::time::{Duration, Instant};
 
 use fgex_proxy::filter::{
-    next_connection_id, ChainSessions, ConnectionMeta, Direction, FilterChain, Verdict, L4,
+    next_connection_id, ChainHandle, ChainSessions, ConnectionMeta, Direction, FilterChain, Verdict,
+    L4,
 };
 use fgex_proxy::rules::{parse_ruleset, parse_ruleset_reusing};
 
@@ -297,6 +298,9 @@ async fn a_filter_that_prints_keeps_working() {
         r#"
 from firegex.pyfilters import pyfilter, ACCEPT, REJECT
 from firegex.pyfilters.models import RawPacket
+
+# As the file loads, too: that is before the worker has said it is ready.
+print("loading", flush=True)
 
 @pyfilter
 def noisy(packet: RawPacket):
@@ -634,7 +638,8 @@ def check_meta(packet: RawPacket):
         worker()
     );
     let deadline = Duration::from_secs(10);
-    let chain = FilterChain::new(parse_ruleset(&json).unwrap(), deadline);
+    let handle = ChainHandle::new(FilterChain::new(parse_ruleset(&json).unwrap(), deadline));
+    let chain = handle.current();
 
     let connection = next_connection_id();
     let meta = ConnectionMeta {
@@ -664,13 +669,14 @@ def check_meta(packet: RawPacket):
     // Edit the filter and reload the ruleset; the replacement worker must also be told
     // the open connection's endpoints.
     filter_file("meta_survives", &format!("{body}\n# edited\n"));
-    let reloaded = FilterChain::new(
+    handle.replace(FilterChain::new(
         parse_ruleset_reusing(&json, &chain.filters()).unwrap(),
         deadline,
-    );
+    ));
     let mut sessions = ChainSessions::new(connection);
     assert_eq!(
-        reloaded
+        handle
+            .current()
             .run(Direction::ClientToServer, b"after_reload", &mut sessions)
             .await,
         Verdict::Accept,
@@ -684,7 +690,6 @@ def check_meta(packet: RawPacket):
 /// middle.
 #[tokio::test]
 async fn new_code_learns_a_connection_its_benched_predecessor_never_saw_is_under_way() {
-    use fgex_proxy::filter::ChainHandle;
     let slow = r#"import time
 from firegex.pyfilters import pyfilter, ACCEPT
 from firegex.pyfilters.models import RawPacket
@@ -748,4 +753,38 @@ def stall(packet: RawPacket):
         handle.current().run(Direction::ClientToServer, b"/1.1\r\n", &mut s2).await,
         Verdict::Reject(_)
     ));
+}
+
+/// A worker that stops reading costs its own life at the deadline, and nothing else.
+///
+/// A pipe with room for a little is ready to be written, and a blocking write of a lot then
+/// waits for the rest with no deadline: one chunk larger than the pipe held the thread and
+/// the worker's lock for good, so the filter was never asked anything again.
+#[tokio::test]
+async fn a_worker_that_stops_reading_is_replaced() {
+    let path = filter_file(
+        "stops_reading",
+        r#"
+import os, signal, threading
+from firegex.pyfilters import pyfilter, ACCEPT, REJECT
+from firegex.pyfilters.models import RawPacket
+
+@pyfilter
+def freeze(packet: RawPacket):
+    if packet.data == b"freeze":
+        threading.Timer(0.1, os.kill, (os.getpid(), signal.SIGSTOP)).start()
+    return REJECT if b"deny" in packet.data else ACCEPT
+"#,
+    );
+    let c = chain_for(&path, 1000);
+    assert_eq!(feed(&c, &[b"freeze"]).await, vec![Verdict::Accept]);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    // Far more than a pipe holds. Nobody reads it, so it goes through unfiltered.
+    feed(&c, &[&vec![b'x'; 1024 * 1024]]).await;
+    let refused = tokio::time::timeout(Duration::from_secs(20), async {
+        while feed(&c, &[b"deny me"]).await == vec![Verdict::Accept] {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    });
+    assert!(refused.await.is_ok(), "the filter never came back");
 }

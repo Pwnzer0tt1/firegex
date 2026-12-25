@@ -1,6 +1,7 @@
 import { ActionIcon, Switch, Alert, Box, Button, Code, Group, Modal, ScrollArea, Space, Stack, Text, Textarea, TextInput } from '@mantine/core';
 import { useEffect, useMemo, useState } from 'react';
 import { BsPlusLg, BsTrashFill } from 'react-icons/bs';
+import { getErrorMessage } from '../../js/utils';
 import { DebugResult, services } from './utils';
 
 /** One pattern under test, with a stable key so React does not reorder the inputs. */
@@ -64,6 +65,7 @@ function highlight(text: string, ranges: { start: number, end: number }[]) {
 }
 
 let nextKey = 0
+const draft = (expr = "", caseSensitive = true): Draft => ({ key: `p${nextKey++}`, expr, caseSensitive })
 
 /**
  * A regex tester inside firegex, running the engine that will enforce the answer.
@@ -77,7 +79,7 @@ export default function RegexDebugger({ opened, onClose, initial }: {
     opened: boolean,
     onClose: () => void,
     /** Patterns to start from, usually the ones already in the filter. */
-    initial?: { expr: string, caseSensitive: boolean, }[],
+    initial?: { expr: string, caseSensitive: boolean }[],
 }) {
     const [drafts, setDrafts] = useState<Draft[]>([])
     const [sample, setSample] = useState("")
@@ -87,42 +89,37 @@ export default function RegexDebugger({ opened, onClose, initial }: {
 
     useEffect(() => {
         if (!opened) return
-        const seed = (initial && initial.length > 0) ? initial : [{ expr: "", caseSensitive: true }]
-        setDrafts(seed.map(p => ({
-            key: `p${nextKey++}`,
-            expr: p.expr,
-            caseSensitive: p.caseSensitive,
-        })))
+        setDrafts(initial?.length ? initial.map(p => draft(p.expr, p.caseSensitive)) : [draft()])
     }, [opened])
 
     const encoded = useMemo(() => encodeSample(sample), [sample])
-    const payload = JSON.stringify(
-        drafts.map(d => [d.expr, d.caseSensitive, ])
-    ) + " " + sample
 
     useEffect(() => {
         if (!opened) return
         const usable = drafts.filter(d => d.expr !== "")
         if (usable.length === 0) { setResult(null); setFailed(null); return }
+        //: Only the answer to what is on screen now: they need not arrive in order.
+        let current = true
         // Debounced: the operator is typing a pattern, and everything in between is a
         // pattern they have not finished writing.
-        const timer = setTimeout(() => {
+        const timer = setTimeout(async () => {
             setRunning(true)
-            services.debug(
-                usable.map(d => ({
-                    id: d.key,
-                    expr: d.expr,
-                    case_sensitive: d.caseSensitive,
-                    
-                    
-                })),
-                encoded.b64,
-            ).then(res => { setResult(res); setFailed(null) })
-                .catch(err => { setResult(null); setFailed(err?.toString() ?? "the engine could not be reached") })
-                .finally(() => setRunning(false))
+            let answer: DebugResult | null = null, why: string | null = null
+            try {
+                answer = await services.debug(
+                    usable.map(d => ({ id: d.key, expr: d.expr, case_sensitive: d.caseSensitive })),
+                    encoded.b64,
+                )
+            } catch (err) {
+                why = getErrorMessage(err)
+            }
+            if (!current) return
+            setResult(answer)
+            setFailed(why)
+            setRunning(false)
         }, 250)
-        return () => clearTimeout(timer)
-    }, [payload, opened])
+        return () => { current = false; clearTimeout(timer) }
+    }, [drafts, encoded, opened])
 
     const errorFor = (key: string) => result?.errors?.find(e => e.id === key)?.error
     const unscannableFor = (key: string) => result?.unscannable?.find(e => e.id === key)
@@ -145,26 +142,26 @@ export default function RegexDebugger({ opened, onClose, initial }: {
         <Space h="md" />
 
         <Stack gap="xs">
-            {drafts.map(draft => {
-                const error = errorFor(draft.key)
-                const unscannable = unscannableFor(draft.key)
-                const count = countFor(draft.key)
-                return <Box key={draft.key} p="sm" bg="dark.8" style={{ borderRadius: 8 }}>
+            {drafts.map(item => {
+                const error = errorFor(item.key)
+                const unscannable = unscannableFor(item.key)
+                const count = countFor(item.key)
+                return <Box key={item.key} p="sm" bg="dark.8" style={{ borderRadius: 8 }}>
                     <Group align="flex-start" wrap="nowrap">
-                        <ActionIcon color="red" variant="subtle" mt={4} onClick={() => setDrafts(d => d.filter(item => item.key !== draft.key))}>
+                        <ActionIcon color="red" variant="subtle" mt={4} onClick={() => setDrafts(d => d.filter(other => other.key !== item.key))}>
                             <BsTrashFill />
                         </ActionIcon>
                         <Stack style={{ flexGrow: 1 }} gap={4}>
-                            <TextInput placeholder="Pattern" value={draft.expr}
-                                onChange={(e) => update(draft.key, { expr: e.target.value })}
+                            <TextInput placeholder="Pattern" value={item.expr}
+                                onChange={(e) => update(item.key, { expr: e.target.value })}
                                 error={error} styles={{ input: { fontFamily: 'monospace' } }} />
                             {unscannable ? <Text size="xs" c="yellow">
                                 Valid pattern, but its match positions cannot be highlighted here ({unscannable.error}).
                             </Text> : null}
                             <Group justify="space-between">
-                                <Switch label="Case sensitive" size="xs" checked={draft.caseSensitive}
-                                    onChange={(e) => update(draft.key, { caseSensitive: e.currentTarget.checked })} />
-                                {sample !== "" && draft.expr !== "" && !error && !unscannable ? (
+                                <Switch label="Case sensitive" size="xs" checked={item.caseSensitive}
+                                    onChange={(e) => update(item.key, { caseSensitive: e.currentTarget.checked })} />
+                                {sample !== "" && item.expr !== "" && !error && !unscannable ? (
                                     <Text size="xs" c={count > 0 ? "yellow" : "dimmed"}>
                                         {count} {count === 1 ? "match" : "matches"}
                                     </Text>
@@ -177,10 +174,7 @@ export default function RegexDebugger({ opened, onClose, initial }: {
         </Stack>
         <Space h="xs" />
         <Button size="xs" variant="light" leftSection={<BsPlusLg size={12} />}
-            onClick={() => setDrafts(d => [...d, {
-                key: `p${nextKey++}`, expr: "", caseSensitive: true,
-                
-            }])}>
+            onClick={() => setDrafts(d => [...d, draft()])}>
             Another pattern
         </Button>
 

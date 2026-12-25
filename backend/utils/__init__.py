@@ -1,4 +1,3 @@
-import asyncio
 from ipaddress import ip_address, ip_interface
 import os
 import re
@@ -10,17 +9,12 @@ try:
 except ImportError:
     nftables = None
 from socketio import AsyncServer
-from typing import Annotated, List, Union
-from pydantic import BaseModel, Field
+from typing import Annotated, Union
+from pydantic import Field
 import traceback
 from pathlib import Path
 
 from fastapi import HTTPException, status
-
-_localhost_env = os.getenv("LOCALHOST_IP", "127.0.0.1")
-if _localhost_env == "None":
-    _localhost_env = "127.0.0.1"
-LOCALHOST_IP = socket.gethostbyname(_localhost_env)
 
 socketio:AsyncServer = None
 sid_list:set = set()
@@ -164,32 +158,22 @@ def safe_join(base_dir: Union[str, Path], *paths: str) -> Path:
 
     return target_path
 
-async def run_func(func, *args, **kwargs):
-    if asyncio.iscoroutinefunction(func): 
-        return await func(*args, **kwargs)
-    else: 
-        return func(*args, **kwargs)
-
 async def socketio_emit(elements:list[str]):
     await socketio.emit("update",elements)
 
 def refactor_name(name:str):
-    name = name.strip()
-    while "  " in name:
-        name = name.replace("  "," ")
-    return name
+    return re.sub(" {2,}", " ", name.strip())
 
 class SysctlManager:
     def __init__(self, ctl_table):
         self.old_table = {}
         self.new_table = {}
         if os.path.isdir("/sys_host/"):
-            self.old_table = dict()
             self.new_table = dict(ctl_table)
             for name in ctl_table.keys():
                 self.old_table[name] = read_sysctl(name)
     
-    def write_table(self, table) -> bool:
+    def write_table(self, table):
         for name, value in table.items():
             if read_sysctl(name) != value:
                 write_sysctl(name, value)
@@ -209,9 +193,7 @@ def write_sysctl(name:str, value:bool):
         f.write("1" if value else "0")
 
 def list_files(mypath):
-    from os import listdir
-    from os.path import isfile, join
-    return [f for f in listdir(mypath) if isfile(join(mypath, f))]
+    return [f for f in os.listdir(mypath) if os.path.isfile(os.path.join(mypath, f))]
 
 def ip_parse(ip:str):
     return str(ip_interface(ip).network)
@@ -277,6 +259,20 @@ def nftables_int_to_json(ip_int):
     ip_addr_cidr = int(str(ip_int).split("/")[1])
     return {"prefix": {"addr": ip_addr, "len": ip_addr_cidr}}
 
+# The pieces of a rule in nft's JSON, for the two modules that write them.
+
+def nft_match(left: dict, right, op: str = "==") -> dict:
+    return {"match": {"op": op, "left": left, "right": right}}
+
+def nft_meta(key: str) -> dict:
+    return {"meta": {"key": key}}
+
+def nft_field(protocol: str, field: str) -> dict:
+    return {"payload": {"protocol": protocol, "field": field}}
+
+def nft_set(key: dict, value) -> dict:
+    return {"mangle": {"key": key, "value": value}}
+
 class Singleton(object):
     __instance = None
     def __new__(class_, *args, **kwargs):
@@ -333,23 +329,6 @@ class NFTableManager(Singleton):
                     out.extend(listed["nftables"])
             return out
         return self.cmd({"list": {"ruleset": None}})["nftables"]
-
-def _json_like(obj: BaseModel|List[BaseModel], unset=False, convert_keys:dict[str, str]=None, exclude:list[str]=None, mode:str="json"):
-    res = obj.model_dump(mode=mode, exclude_unset=not unset)
-    if convert_keys:
-        for from_k, to_k in convert_keys.items():
-            if from_k in res:
-                res[to_k] = res.pop(from_k)
-    if exclude:
-        for ele in exclude:
-            if ele in res:
-                del res[ele]
-    return res
-
-def json_like(obj: BaseModel|List[BaseModel], unset=False, convert_keys:dict[str, str]=None, exclude:list[str]=None, mode:str="json") -> dict:
-    if isinstance(obj, list):
-        return [_json_like(ele, unset=unset, convert_keys=convert_keys, exclude=exclude, mode=mode) for ele in obj]
-    return _json_like(obj, unset=unset, convert_keys=convert_keys, exclude=exclude, mode=mode)
 
 def nicenessify(priority:int, pid:int|None=None):
     try:

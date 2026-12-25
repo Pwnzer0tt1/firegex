@@ -38,7 +38,7 @@ fn yes() -> bool {
     true
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Default)]
 pub struct DebugResponse {
     pub matches: Vec<DebugMatch>,
     /// Per pattern, the compile error if there was one. A ruleset with one broken
@@ -53,7 +53,6 @@ pub struct DebugResponse {
     /// patterns streaming accepts. Saying so beats either refusing them or silently
     /// showing no matches.
     pub unscannable: Vec<DebugError>,
-
     pub truncated: bool,
 }
 
@@ -98,116 +97,55 @@ fn b64_decode(input: &str) -> Result<Vec<u8>, String> {
 
 /// Scan one sample with one set of patterns.
 pub fn run(request: &str) -> DebugResponse {
-    let req: DebugRequest = match serde_json::from_str(request) {
-        Ok(r) => r,
-        Err(e) => {
-            return DebugResponse {
-                matches: Vec::new(),
-                errors: Vec::new(),
-                error: Some(format!("malformed request: {e}")),
-                unscannable: Vec::new(),
-                truncated: false,
-            }
-        }
-    };
-    let sample = match b64_decode(&req.sample) {
-        Ok(s) => s,
-        Err(e) => {
-            return DebugResponse {
-                matches: Vec::new(),
-                errors: Vec::new(),
-                error: Some(e),
-                unscannable: Vec::new(),
-                truncated: false,
-            }
-        }
-    };
+    let mut response = DebugResponse::default();
+    if let Err(why) = scan(request, &mut response) {
+        response.error = Some(why);
+    }
+    response
+}
+
+/// Fills in `response` as it goes, so what was learnt about each pattern is still answered
+/// when the scan itself fails.
+fn scan(request: &str, response: &mut DebugResponse) -> Result<(), String> {
+    let request: DebugRequest =
+        serde_json::from_str(request).map_err(|e| format!("malformed request: {e}"))?;
+    let sample = b64_decode(&request.sample)?;
 
     // Compiled one at a time rather than as a set: a set reports only the first
     // pattern that failed, and the point of a tester is to say which of the operator's
     // patterns is wrong and why.
-    let mut errors = Vec::new();
-    let mut unscannable = Vec::new();
-    let mut good = Vec::new();
-    for p in &req.patterns {
-        let pattern = Pattern {
-            expr: p.expr.clone(),
-            case_sensitive: p.case_sensitive,
-        };
+    let mut ids = Vec::new();
+    let mut patterns = Vec::new();
+    for DebugPattern { id, expr, case_sensitive } in request.patterns {
         // Validity is judged against the mode this pattern will actually run in, so the
         // tester's verdict is the same one the datapath will reach.
-        let runtime_mode = Mode::Stream;
-        if let Err(e) = hyperscan::Database::compile(std::slice::from_ref(&pattern), runtime_mode)
-        {
-            errors.push(DebugError { id: p.id.clone(), error: e });
+        if let Err(error) = hyperscan::Database::validate(&expr, case_sensitive, Mode::Stream) {
+            response.errors.push(DebugError { id, error });
             continue;
         }
         // Showing where it matches is a separate question: only block mode reports
         // offsets, and it accepts slightly less.
-        match hyperscan::Database::compile(std::slice::from_ref(&pattern), Mode::Block) {
-            Ok(_) => good.push((p.id.clone(), pattern)),
-            Err(e) => unscannable.push(DebugError { id: p.id.clone(), error: e }),
-        }
-    }
-
-    if good.is_empty() {
-        return DebugResponse {
-            matches: Vec::new(),
-            errors,
-            error: None,
-            unscannable,
-            truncated: false,
-        };
-    }
-
-    let (ids, patterns): (Vec<String>, Vec<Pattern>) = good.into_iter().unzip();
-    let db = match hyperscan::Database::compile(&patterns, Mode::Block) {
-        Ok(db) => db,
-        Err(e) => {
-            return DebugResponse {
-                matches: Vec::new(),
-                errors,
-                error: Some(e),
-                unscannable,
-                truncated: false,
+        match hyperscan::Database::validate(&expr, case_sensitive, Mode::Block) {
+            Ok(()) => {
+                ids.push(id);
+                patterns.push(Pattern { expr, case_sensitive });
             }
+            Err(error) => response.unscannable.push(DebugError { id, error }),
         }
-    };
-    let hits = match hyperscan::scan_block(&db, &sample, MATCH_LIMIT) {
-        Ok(h) => h,
-        Err(e) => {
-            return DebugResponse {
-                matches: Vec::new(),
-                errors,
-                error: Some(e),
-                unscannable,
-                truncated: false,
-            }
-        }
-    };
-    let truncated = hits.len() >= MATCH_LIMIT;
-
-
-
-    DebugResponse {
-        matches: hits
-            .into_iter()
-            .map(|m| DebugMatch {
-                id: ids
-                    .get(m.id as usize)
-                    .cloned()
-                    .unwrap_or_else(|| "unknown".to_string()),
-                from: m.from,
-                to: m.to,
-            })
-            .collect(),
-        errors,
-        error: None,
-        unscannable,
-        truncated,
     }
+    if patterns.is_empty() {
+        return Ok(());
+    }
+
+    let db = hyperscan::Database::compile(&patterns, Mode::Block)?;
+    let hits = hyperscan::scan_block(&db, &sample, MATCH_LIMIT)?;
+    response.truncated = hits.len() >= MATCH_LIMIT;
+    response.matches = hits
+        .into_iter()
+        .map(|m| DebugMatch { id: ids[m.id as usize].clone(), from: m.from, to: m.to })
+        .collect();
+    Ok(())
 }
-
 
 #[cfg(test)]
 mod tests {
@@ -234,8 +172,6 @@ mod tests {
         }
         run(&format!(r#"{{"patterns":{patterns},"sample":"{encoded}"}}"#))
     }
-
-
 
     #[test]
     fn reports_where_a_pattern_matched() {

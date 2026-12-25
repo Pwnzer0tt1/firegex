@@ -40,3 +40,30 @@ def test_the_line_saying_what_was_dropped_has_a_number_of_its_own(monkeypatch):
     summary = [e for e in entries if "more line(s)" in e["text"]]
     assert summary, "nothing said how many lines were dropped"
     assert seqs.count(summary[0]["seq"]) == 1, "the summary shares its number with a line"
+
+
+def test_a_line_added_while_a_batch_is_on_its_way_follows_it(monkeypatch):
+    """It found the flush still running and left itself to it, and the flush had already
+    taken what it was going to send: the line waited for the next one to be written."""
+    import utils
+
+    log = logs.ServiceLog("s")
+
+    class Slow(_Socket):
+        async def emit(self, event, payload):
+            await super().emit(event, payload)
+            if len(self.sent) == 1:
+                log.add(logs.LEVEL.OUTPUT, "the last words")
+
+    socket = Slow()
+    monkeypatch.setattr(utils, "socketio", socket)
+    monkeypatch.setattr(logs, "FLUSH_INTERVAL", 0)
+
+    async def run():
+        log.add(logs.LEVEL.OUTPUT, "first")
+        await log._flush_task
+
+    asyncio.run(run())
+    texts = [e["text"] for event, payload in socket.sent if event == "log"
+             for e in payload["entries"]]
+    assert texts == ["first", "the last words"], texts

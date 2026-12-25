@@ -1,24 +1,22 @@
+from collections import deque
+from dataclasses import dataclass, field
+import zlib
+
+import brotli
+from websockets.exceptions import PayloadTooBig
+from websockets.extensions.permessage_deflate import PerMessageDeflate
+from websockets.frames import Frame
+
 from firegex import _llhttp
-from firegex.pyfilters.internals.exceptions import NotReadyToRun
+from firegex._llhttp import PAUSED_H2_UPGRADE, PAUSED_UPGRADE
+from firegex.pyfilters.internals import zstd_compat
 from firegex.pyfilters.internals.data import DEFAULT_STREAM_MAX_SIZE, DataStreamCtx
 from firegex.pyfilters.internals.exceptions import (
-    StreamFullDrop,
-    StreamFullReject,
-    RejectConnection,
     DropPacket,
+    NotReadyToRun,
+    RejectConnection,
 )
-from firegex.pyfilters.internals.models import FullStreamAction, ExceptionAction
-from dataclasses import dataclass, field
-from collections import deque
-from firegex.pyfilters.internals import zstd_compat
-import gzip
-import io
-import zlib
-import brotli
-import traceback
-from websockets.frames import Frame
-from websockets.extensions.permessage_deflate import PerMessageDeflate
-from firegex._llhttp import PAUSED_H2_UPGRADE, PAUSED_UPGRADE
+from firegex.pyfilters.internals.models import ExceptionAction
 
 
 #: Whether this process has said that it met connections in the middle of a message.
@@ -86,9 +84,6 @@ class InternalHTTPMessage:
     #: to arrive. Passed over when it does, so the frame after it is found where it
     #: starts rather than read out of the middle of the one before.
     grpc_skip: int = field(default=0)
-    #: The body would have decoded to more than a filter may hold (`stream_max_size`),
-    #: so it was left as it arrived and the full-stream action decides what happens.
-    decoded_too_large: bool = field(default=False)
 
 
 @dataclass
@@ -102,7 +97,6 @@ class InternalHttpBuffer:
     _status_buffer: bytes = field(default_factory=bytes)
     _current_header_field: bytes = field(default_factory=bytes)
     _current_header_value: bytes = field(default_factory=bytes)
-    _ws_packet_stream: bytes = field(default_factory=bytes)
 
 
 class _TooLarge(Exception):
@@ -120,12 +114,36 @@ def _inflate(data: bytes, wbits: int, limit: int) -> bytes:
     return out
 
 
+def _undeflate(data: bytes, limit: int) -> bytes:
+    # Both spellings, because both are on the wire. RFC 7230 defines `deflate` as the zlib
+    # format of RFC 1950, and plenty of servers send the raw stream instead — browsers accept
+    # either, and a decoder that takes only one lets half the compressed traffic reach a
+    # filter still compressed, where a pattern finds nothing.
+    for wbits in (-zlib.MAX_WBITS, zlib.MAX_WBITS):
+        try:
+            return _inflate(data, wbits, limit)
+        except zlib.error:
+            continue
+    raise zlib.error("neither raw nor zlib-wrapped")
+
+
 def _gunzip(data: bytes, limit: int) -> bytes:
-    with gzip.GzipFile(fileobj=io.BytesIO(data)) as f:
-        out = f.read(limit + 1)
-    if len(out) > limit:
-        raise _TooLarge()
-    return out
+    """Every member of a gzip body, one after the other.
+
+    Whatever follows the last one is ignored, as `gzip` and most clients do: refusing the
+    whole body for it handed a filter the compressed bytes of something the other end reads.
+    """
+    out = b""
+    while True:
+        decoder = zlib.decompressobj(zlib.MAX_WBITS | 16)
+        out += decoder.decompress(data, limit + 1 - len(out))
+        if len(out) > limit:
+            raise _TooLarge()
+        if not decoder.eof:
+            raise EOFError("the gzip stream ends before it is finished")
+        data = decoder.unused_data.lstrip(b"\0")
+        if not data.startswith(b"\x1f\x8b"):
+            return out
 
 
 def _unbrotli(data: bytes, limit: int) -> bytes:
@@ -145,6 +163,108 @@ def _unzstd(data: bytes, limit: int) -> bytes:
     if len(out) > limit:
         raise _TooLarge()
     return out
+
+
+_DECODERS = {
+    "gzip": _gunzip,
+    "x-gzip": _gunzip,
+    "deflate": _undeflate,
+    "br": _unbrotli,
+    "zstd": _unzstd,
+    "identity": lambda data, _limit: data,
+}
+
+
+def _decode_body(body: bytes, content_encoding: str, limit: int) -> bytes | None:
+    """`body` with every encoding undone, or `None` for one that cannot be.
+
+    Every step is held to `limit`, so a stack of encodings cannot multiply past it.
+    """
+    for encoding in reversed(content_encoding.lower().split(",")):
+        encoding = encoding.strip()
+        if not encoding or not body:
+            continue
+        decode = _DECODERS.get(encoding)
+        if decode is None:
+            return None
+        try:
+            body = decode(body, limit)
+        except _TooLarge:
+            raise
+        except Exception as e:
+            print(f"Error decompressing {encoding}: {e}: skipping", flush=True)
+            return None
+    return body
+
+
+def _ws_frame_size(data: bytes) -> int | None:
+    """How long the WebSocket frame at the start of `data` is, header included, or `None`
+    until enough of the header is there to say."""
+    if len(data) < 2:
+        return None
+    length = data[1] & 0x7F
+    header = 2 + {126: 2, 127: 8}.get(length, 0)
+    if len(data) < header:
+        return None
+    if header > 2:
+        length = int.from_bytes(data[2:header], "big")
+    return header + (4 if data[1] & 0x80 else 0) + length
+
+
+def _read_ws_frame(data: bytes, deflate: PerMessageDeflate, limit: int) -> Frame:
+    """The one WebSocket frame `data` is, unmasked and decompressed.
+
+    Masked or not is read off the frame, and compression is undone whether or not it was
+    negotiated: a service lenient about either would be reading what a filter was not shown.
+    """
+    at = 0
+
+    def read_exact(n: int):
+        nonlocal at
+        at += n
+        return data[at - n : at]
+        yield  # what makes this the generator `Frame.parse` drives
+
+    parsing = Frame.parse(
+        read_exact, mask=bool(data[1] & 0x80), max_size=limit, extensions=[deflate]
+    )
+    try:
+        next(parsing)
+    except StopIteration as done:
+        return done.value
+    raise RuntimeError("a whole frame was not enough to read one")
+
+
+def _may_be_a_request(data: bytes) -> bool:
+    """Whether `data`, at the start of a message, could still be an HTTP one.
+
+    A letter, or the blank line some clients leave between requests, and then more text. A
+    WebSocket frame can begin with a letter too, but a client masks what it sends and the
+    bit that says so makes the second byte something no HTTP method contains.
+    """
+    return (data[:1].isalpha() or data[0] in b"\r\n") and data[1:2] < b"\x80"
+
+
+class _Exchange:
+    """What the two directions of one connection have to tell each other.
+
+    Each direction has a parser of its own, and two things only the other one knows. How a
+    response is framed depends on the request: an answer to `HEAD` states the length of a
+    body it does not carry, and reading that as a body swallowed the next response on the
+    connection whole. And whether a connection leaves HTTP depends on the answer: `Upgrade`
+    is a question any client can ask and most services ignore, and taking the question for
+    the answer put every later request on that connection past the filters.
+    """
+
+    def __init__(self):
+        #: The method of every request whose answer has not begun, oldest first.
+        self.unanswered: deque[str] = deque()
+        #: The last request that asked to leave HTTP, until its answer has been acted on.
+        self.asked: InternalHTTPMessage | None = None
+        #: What the service said to the last request to leave HTTP: `None` until it does.
+        self.switched: bool | None = None
+        #: The `Upgrade` header of the answer that switched, which names the protocol.
+        self.protocol = ""
 
 
 def _flush_body(parser: "InternalCallbackHandler") -> None:
@@ -178,14 +298,8 @@ def _flush_body(parser: "InternalCallbackHandler") -> None:
 
 
 class InternalCallbackHandler:
-    buffers = InternalHttpBuffer()
-    msg = InternalHTTPMessage()
     save_body = True
     raised_error = False
-    has_begun = False
-    messages: deque[InternalHTTPMessage] = deque()
-    _ws_extentions = None
-    _ws_raised_error = False
     release_message_headers = True
     #: Hand the message over as its body arrives, not only when it is finished.
     #:
@@ -197,18 +311,57 @@ class InternalCallbackHandler:
     #: finished bodies would be called once, at the end, which is too late to be a
     #: firewall.
     release_body_chunks = False
-    #: Whether a chunk has arrived that has not been handed over yet.
-    _body_chunk_pending = False
     #: The most a body may decode to, and a WebSocket message decompress to. Set from
     #: `stream_max_size` before every parse, because what a filter may hold is the
     #: operator's number: a body arrives under that cap compressed, and a megabyte of
     #: gzip is a gigabyte of zeroes — or of anything else that compresses as well.
     max_decoded_size = DEFAULT_STREAM_MAX_SIZE
 
+    def __init__(self, exchange: _Exchange):
+        super().__init__()
+        self.exchange = exchange
+        self.buffers = InternalHttpBuffer()
+        self.msg = InternalHTTPMessage()
+        #: Finished messages nobody has taken yet.
+        self.messages: deque[InternalHTTPMessage] = deque()
+        #: Whether a message has begun and not finished.
+        self.has_begun = False
+        #: Whether the headers of `msg` were already in when the packet at hand arrived.
+        self.headers_were_set = False
+        #: Whether a body chunk has arrived that has not been handed over yet.
+        self._body_chunk_pending = False
+        #: Whether this packet carried something larger than a filter may hold once decoded.
+        #: It is left as it arrived, and the full-stream action decides what happens.
+        self.too_large = False
+        #: Whether what travels in this direction has stopped being HTTP/1.
+        self.left_http = False
+        self._ws_deflate: PerMessageDeflate | None = None
+        self._ws_unreadable = False
+        #: The start of a WebSocket frame whose rest has not arrived.
+        self._ws_partial = b""
+        #: How much of a frame larger than the cap is still to be passed over.
+        self._ws_skip = 0
+
     def reset_data(self):
         self.msg = InternalHTTPMessage()
         self.buffers = InternalHttpBuffer()
         self.messages.clear()
+
+    def flush(self, incoming: int, limit: int):
+        """Let go of everything held, to make room for `incoming` more bytes under `limit`."""
+        self.messages.clear()
+        msg = self.msg
+        msg.total_size -= len(msg.stream) + sum(len(frame.data) for frame in msg.ws_stream)
+        msg.stream = b""
+        msg.ws_stream = []
+        # Whatever the body is at: none yet for a message still in its headers — where
+        # `len(body)` used to raise, so headers past the cap were an exception rather than
+        # a flush and the packet failed open.
+        _flush_body(self)
+        # Not once the connection has left HTTP: what is left is the request that opened
+        # it, which every frame after is shown with and which will not come again.
+        if self.total_size + incoming > limit and not self.left_http:
+            self.reset_data()
 
     def on_message_begin(self):
         self.buffers = InternalHttpBuffer()
@@ -278,11 +431,10 @@ class InternalCallbackHandler:
         self.buffers._current_header_field = b""
         self.buffers._current_header_value = b""
         self.msg.headers_complete = True
-        self.msg.method = self.method_parsed
+        self.msg.method = self.method
         self.msg.status_code = self.status_code
-        self.msg.content_length = self.content_length_parsed
-        self.msg.should_upgrade = self.should_upgrade
-        self.msg.keep_alive = self.keep_alive
+        self.msg.content_length = self.content_length
+        self.msg.keep_alive = self.should_keep_alive
         self.msg.http_version = self.http_version
         self.msg.content_type = self.content_type
         self.msg.content_encoding = self.content_encoding
@@ -302,84 +454,24 @@ class InternalCallbackHandler:
 
     def on_message_complete(self):
         self.msg.body = self.buffers._body_buffer
-        self.msg.should_upgrade = self.should_upgrade
         self.buffers._body_buffer = b""
         if self.save_body:
-            encodings = [ele.strip() for ele in self.content_encoding.lower().split(",")]
-            decode_success = True
-            decoding_body = self.msg.body
-            # Every step under the same limit, so a stack of encodings cannot multiply past it.
-            limit = self.max_decoded_size
             try:
-                for enc in reversed(encodings):
-                    if not enc:
-                        continue
-                    if enc == "deflate":
-                        # Both spellings, because both are on the wire. RFC 7230 defines
-                        # `deflate` as the zlib format of RFC 1950, and plenty of servers
-                        # send the raw stream instead — browsers accept either, and a decoder
-                        # that takes only one lets half the compressed traffic reach a filter
-                        # still compressed, where a pattern finds nothing and the only trace
-                        # is a line on stdout saying it skipped.
-                        for wbits in (-zlib.MAX_WBITS, zlib.MAX_WBITS):
-                            try:
-                                decoding_body = _inflate(decoding_body, wbits, limit)
-                            except zlib.error:
-                                continue
-                            break
-                        else:
-                            print("Error decompressing deflate: neither raw nor zlib-wrapped: "
-                                  "skipping", flush=True)
-                            decode_success = False
-                            break
-                    elif enc == "br":
-                        try:
-                            decoding_body = _unbrotli(decoding_body, limit)
-                        except _TooLarge:
-                            raise
-                        except Exception as e:
-                            print(f"Error decompressing brotli: {e}: skipping", flush=True)
-                            decode_success = False
-                            break
-                    elif (
-                        enc == "gzip" or enc == "x-gzip"
-                    ):  # https://datatracker.ietf.org/doc/html/rfc2616#section-3.5
-                        try:
-                            decoding_body = _gunzip(decoding_body, limit)
-                        except _TooLarge:
-                            raise
-                        except Exception as e:
-                            print(f"Error decompressing gzip: {e}: skipping", flush=True)
-                            decode_success = False
-                            break
-                    elif enc == "zstd":
-                        try:
-                            decoding_body = _unzstd(decoding_body, limit)
-                        except _TooLarge:
-                            raise
-                        except Exception as e:
-                            print(f"Error decompressing zstd: {e}: skipping", flush=True)
-                            decode_success = False
-                            break
-                    elif enc == "identity":
-                        pass  # No need to do anything https://datatracker.ietf.org/doc/html/rfc2616#section-3.5 (it's possible to be found also if it should't be used)
-                    else:
-                        decode_success = False
-                        break
+                decoded = _decode_body(
+                    self.msg.body, self.content_encoding, self.max_decoded_size
+                )
             except _TooLarge:
-                print(f"[WARNING] The body decodes to more than {limit} bytes "
+                print(f"[WARNING] The body decodes to more than {self.max_decoded_size} bytes "
                       f"(FGEX_STREAM_MAX_SIZE): left as it arrived", flush=True)
-                self.msg.decoded_too_large = True
-                decode_success = False
-
-            if decode_success:
-                self.msg.body = decoding_body
+                self.too_large = True
+                decoded = None
+            if decoded is not None:
+                self.msg.body = decoded
                 self.msg.body_decoded = True
 
         self.msg.message_complete = True
         self.has_begun = False
-        if not self._packet_to_stream():
-            self.messages.append(self.msg)
+        self.messages.append(self.msg)
 
     @property
     def user_agent(self) -> str:
@@ -394,14 +486,6 @@ class InternalCallbackHandler:
         return self.msg.lheaders.get("content-type", "")
 
     @property
-    def keep_alive(self) -> bool:
-        return self.should_keep_alive
-
-    @property
-    def should_upgrade(self) -> bool:
-        return self.is_upgrading
-
-    @property
     def http_version(self) -> str:
         """`"1.1"`, `"1.0"`, `""` if the parser has not read a version yet.
 
@@ -414,10 +498,6 @@ class InternalCallbackHandler:
         return f"{self.major}.{self.minor}"
 
     @property
-    def method_parsed(self) -> str:
-        return self.method
-
-    @property
     def total_size(self) -> int:
         """Total size used by the parser"""
         tot = self.msg.total_size
@@ -425,143 +505,159 @@ class InternalCallbackHandler:
             tot += msg.total_size
         return tot
 
-    @property
-    def content_length_parsed(self) -> int:
-        return self.content_length
-
     def _is_input(self) -> bool:
         raise NotImplementedError()
 
+    def _on_leaving_http(self, h2_preface: bool):
+        """The parser stopped where a message says that HTTP/1 ends."""
+        raise NotImplementedError()
+
+    def _has_left_http(self, data: bytes) -> bool:
+        """Whether `data`, which comes next in this direction, is something else than HTTP/1."""
+        return self.left_http
+
     def _packet_to_stream(self):
-        return self.should_upgrade and self.save_body
+        return self.left_http and self.save_body
+
+    def _leave_http(self, protocol: str):
+        protocol = protocol.lower()
+        self.left_http = True
+        self.msg.upgrading_to_ws = "websocket" in protocol
+        self.msg.upgrading_to_h2 = "h2" in protocol
+        # Whatever is neither is carried as it is, in `stream`.
+        self._ws_unreadable = not self.msg.upgrading_to_ws
+        self._ws_deflate = PerMessageDeflate(False, False, 15, 15)
+        self._ws_partial = b""
+        self._ws_skip = 0
+
+    def _to_stream(self, data: bytes):
+        self.msg.stream += data
+        self.msg.total_size += len(data)
 
     def _stream_parser(self, data: bytes):
-        if self.msg.upgrading_to_ws:
-            if self._ws_raised_error:
-                self.msg.stream += data
-                self.msg.total_size += len(data)
-                return
-            self.buffers._ws_packet_stream += data
-            while True:
-                try:
-                    new_frame, self.buffers._ws_packet_stream = (
-                        self._parse_websocket_frame(self.buffers._ws_packet_stream)
-                    )
-                except Exception:
-                    print(
-                        "[WARNING] Websocket parsing failed, passing data to stream...",
-                        flush=True,
-                    )
-                    traceback.print_exc()
-                    self._ws_raised_error = True
-                    self.msg.stream += self.buffers._ws_packet_stream
-                    self.buffers._ws_packet_stream = b""
-                    self.msg.total_size += len(data)
-                    return
-                if new_frame is None:
-                    break
-                self.msg.ws_stream.append(new_frame)
-                self.msg.total_size += len(new_frame.data)
-        if self.msg.upgrading_to_h2:
-            self.msg.total_size += len(data)
-            self.msg.stream += data
-
-    def _parse_websocket_ext(self):
-        ext_ws = []
-        req_ext = []
-        for ele in self.msg.lheaders.get("sec-websocket-extensions", "").split(","):
-            for xt in ele.split(";"):
-                req_ext.append(xt.strip().lower())
-
-        for ele in req_ext:
-            if ele == "permessage-deflate":
-                ext_ws.append(PerMessageDeflate(False, False, 15, 15))
-        return ext_ws
-
-    def _parse_websocket_frame(self, data: bytes) -> tuple[Frame | None, bytes]:
-        if self._ws_extentions is None:
-            if self._is_input():
-                self._ws_extentions = []  # Fallback to no options
-            else:
-                self._ws_extentions = (
-                    self._parse_websocket_ext()
-                )  # Extentions used are choosen by the server response
-        read_buffering = bytearray()
-
-        def read_exact(n: int):
-            nonlocal read_buffering
-            buffer = bytearray(read_buffering)
-            while len(buffer) < n:
-                data = yield
-                if data is None:
-                    raise RuntimeError("Should not send None to this generator")
-                buffer.extend(data)
-            new_data = bytes(buffer[:n])
-            read_buffering = buffer[n:]
-            return new_data
-
-        parsing = Frame.parse(
-            read_exact, extensions=self._ws_extentions, mask=self._is_input(),
-            # A compressed message is inflated by the extension, and without a bound on
-            # it a frame of a few kilobytes is as many gigabytes as it says it is. Past
-            # the bound the frame is refused, and the connection's data is carried on as
-            # a plain stream — the same as any frame that will not parse.
-            max_size=self.max_decoded_size,
-        )
-        parsing.send(None)
-        try:
-            parsing.send(bytearray(data))
-        except StopIteration as e:
-            return e.value, read_buffering
-
-        return None, read_buffering
+        if not self.save_body:
+            return
+        if self._ws_unreadable:
+            return self._to_stream(data)
+        data = self._ws_partial + data
+        while True:
+            passed, self._ws_skip = data[: self._ws_skip], max(0, self._ws_skip - len(data))
+            data = data[len(passed) :]
+            size = _ws_frame_size(data)
+            if size is None:
+                break
+            if size > self.max_decoded_size:
+                # Passed over to its end, so that the frame after it is found where it
+                # starts. One frame past the cap used to be the last one ever read.
+                print(f"[WARNING] A WebSocket frame of {size} bytes is larger than "
+                      f"FGEX_STREAM_MAX_SIZE: passed over", flush=True)
+                self.too_large = True
+                self._ws_skip = size
+                continue
+            if len(data) < size:
+                break
+            try:
+                frame = _read_ws_frame(data[:size], self._ws_deflate, self.max_decoded_size)
+            except Exception as e:
+                # The compression window is shared by every message of a direction, so one
+                # that could not be decoded takes the ones after it along.
+                print(f"[WARNING] A WebSocket frame could not be read ({e or type(e).__name__}): "
+                      f"the rest of this direction is in `stream`, as it arrives", flush=True)
+                self.too_large |= isinstance(e, PayloadTooBig)
+                self._ws_unreadable = True
+                self._ws_partial = b""
+                return self._to_stream(data)
+            data = data[size:]
+            self.msg.ws_stream.append(frame)
+            self.msg.total_size += len(frame.data)
+        self._ws_partial = data
 
     def parse_data(self, data: bytes):
-        if self._packet_to_stream():  # This is a websocket upgrade!
-            self._stream_parser(data)
-        else:
+        self.too_large = False
+        while data and not self._has_left_http(data):
             try:
                 reason, consumed = self.execute(data)
-                if reason == PAUSED_UPGRADE:
-                    self.msg.upgrading_to_ws = True
-                    self.msg.message_complete = True
-                    self._stream_parser(data[consumed:])
-                elif reason == PAUSED_H2_UPGRADE:
-                    self.msg.upgrading_to_h2 = True
-                    self.msg.message_complete = True
-                    self._stream_parser(data[consumed:])
-            except Exception as e:
+            except Exception:
                 self.raised_error = True
-                raise e
-
-    def pop_message(self):
-        return self.messages.popleft()
+                raise
+            if reason not in (PAUSED_UPGRADE, PAUSED_H2_UPGRADE):
+                return
+            data = data[consumed:]
+            self.reset()
+            self._on_leaving_http(reason == PAUSED_H2_UPGRADE)
+        if data:
+            self._stream_parser(data)
 
     def pop_all_messages(self):
         tmp = self.messages
         self.messages = deque()
         return tmp
 
-    def __repr__(self):
-        return f"<InternalCallbackHandler msg={self.msg} buffers={self.buffers} save_body={self.save_body} raised_error={self.raised_error} has_begun={self.has_begun} messages={self.messages}>"
-
 
 class InternalHttpRequest(InternalCallbackHandler, _llhttp.Request):
-    def __init__(self):
-        super(InternalCallbackHandler, self).__init__()
-        super(_llhttp.Request, self).__init__()
-
     def _is_input(self):
         return True
 
+    def on_headers_complete(self):
+        super().on_headers_complete()
+        self.exchange.unanswered.append(self.msg.method)
+
+    def _on_leaving_http(self, h2_preface: bool):
+        # Asked, not agreed: the service may ignore it and go on reading requests, and so
+        # does this until it says otherwise.
+        self.msg.should_upgrade = True
+        self.exchange.asked = self.msg
+        self.exchange.switched = None
+        if h2_preface:
+            self._leave_http("h2")
+
+    def _has_left_http(self, data: bytes) -> bool:
+        exchange, asked = self.exchange, self.exchange.asked
+        if exchange.switched is False:
+            # Refused: whatever was taken for another protocol meanwhile, this is HTTP.
+            exchange.asked, self.left_http = None, False
+        elif exchange.switched:
+            if asked:
+                self.msg, exchange.asked = asked, None
+            if not self.left_http:
+                self._leave_http(exchange.protocol)
+        elif (
+            asked
+            and not self.left_http
+            and not self.has_begun
+            and not _may_be_a_request(data)
+        ):
+            # Not waiting for the answer. If the service agrees it reads this as what was
+            # asked for, and if it does not, as a malformed request.
+            self.msg = asked
+            self._leave_http(asked.lheaders.get("upgrade", ""))
+        return self.left_http
+
 
 class InternalHttpResponse(InternalCallbackHandler, _llhttp.Response):
-    def __init__(self):
-        super(InternalCallbackHandler, self).__init__()
-        super(_llhttp.Response, self).__init__()
-
     def _is_input(self):
         return False
+
+    def on_headers_complete(self):
+        super().on_headers_complete()
+        status = self.msg.status_code or 0
+        if 100 <= status < 200 and status != 101:
+            return 0  # on the way to an answer, not the answer
+        exchange = self.exchange
+        method = exchange.unanswered.popleft() if exchange.unanswered else ""
+        if status == 101 or (method == "CONNECT" and 200 <= status < 300):
+            exchange.switched = True
+            asked = exchange.asked.lheaders if exchange.asked else {}
+            exchange.protocol = self.msg.lheaders.get("upgrade") or asked.get("upgrade", "")
+            return 2
+        if not exchange.unanswered:
+            # The last thing asked has been answered, and with an ordinary response.
+            exchange.switched = False
+        return 1 if method == "HEAD" else 0
+
+    def _on_leaving_http(self, h2_preface: bool):
+        self.msg.should_upgrade = True
+        self._leave_http(self.exchange.protocol)
 
 
 class HttpHistory:
@@ -590,10 +686,7 @@ class HttpHistory:
 
     @classmethod
     def _fetch_packet(cls, internal_data: DataStreamCtx):
-        if (
-            internal_data.current_pkt is None
-            or internal_data.current_pkt.is_stream is False
-        ):
+        if internal_data.current_pkt is None or not internal_data.current_pkt.is_stream:
             raise NotReadyToRun()
 
         for key in ("http_module", "http_full", "http_header"):
@@ -721,19 +814,25 @@ def _flush_pending_history(
 class InternalBasicHttpMetaClass:
     """Internal class to handle HTTP requests and responses"""
 
+    #: What `__repr__` says before what every message has.
+    _repr_first: tuple[str, ...] = ()
+
     def __init__(
         self,
         parser: InternalHttpRequest | InternalHttpResponse,
         msg: InternalHTTPMessage,
     ):
         self._parser = parser
-        self.raised_error = False
-        self._message: InternalHTTPMessage | None = msg
+        self._message: InternalHTTPMessage = msg
         self._history: HttpHistory | None = None
-        self._contructor_hook()
 
-    def _contructor_hook(self):
-        pass
+    def __repr__(self):
+        shown = {name: getattr(self, name) for name in (*self._repr_first, "url", "headers")}
+        shown["body"] = f"[{len(self.body or b'')} bytes]"
+        for name in ("http_version", "keep_alive", "should_upgrade", "headers_complete",
+                     "message_complete", "content_length", "stream", "ws_stream"):
+            shown[name] = getattr(self, name)
+        return f"<{type(self).__name__} {' '.join(f'{k}={v}' for k, v in shown.items())}>"
 
     @property
     def history(self) -> HttpHistory:
@@ -848,259 +947,172 @@ class InternalBasicHttpMetaClass:
 
     @classmethod
     def _fetch_packet(cls, internal_data: DataStreamCtx):
-        if (
-            internal_data.current_pkt is None
-            or internal_data.current_pkt.is_stream is False
-        ):
+        packet = internal_data.current_pkt
+        if packet is None or not packet.is_stream:
             raise NotReadyToRun()
 
-        ParserType = (
-            InternalHttpRequest
-            if internal_data.current_pkt.is_input
-            else InternalHttpResponse
-        )
-        parser_key = f"{cls._parser_class()}_{'in' if internal_data.current_pkt.is_input else 'out'}"
+        name = cls._parser_class()
+        context = internal_data.data_handler_context
+        parser_key = f"{name}_{'in' if packet.is_input else 'out'}"
 
-        # A connection this filter met already open, and in the middle of a message: it
-        # cannot be read from where it came in, and it did nothing wrong. See below.
-        if internal_data.data_handler_context.get(f"{parser_key}_met_mid_message"):
+        # A direction these filters have stopped reading: met in the middle of a message,
+        # or past the cap with `FullStreamAction.ACCEPT`.
+        if context.get(f"{parser_key}_carried"):
             raise NotReadyToRun()
 
-        parser = internal_data.data_handler_context.get(parser_key, None)
+        parser = context.get(parser_key)
         if parser is None or parser.raised_error:
-            parser: InternalHttpRequest | InternalHttpResponse = ParserType()
-            internal_data.data_handler_context[parser_key] = parser
+            exchange = context.setdefault(f"{name}_exchange", _Exchange())
+            parser = (InternalHttpRequest if packet.is_input else InternalHttpResponse)(exchange)
+            context[parser_key] = parser
 
+        # What the model asks of its parser, set before parsing because that happens before
+        # any instance of the model exists.
         parser.release_message_headers = cls._should_release_message_headers()
-        # Set here and not only in the constructor hook, for the same reason the line
-        # above is: parsing happens before any instance exists, and a flag applied
-        # afterwards would take effect one packet late.
         parser.release_body_chunks = cls._should_release_body_chunks()
         parser.save_body = cls._save_body()
         parser.max_decoded_size = internal_data.stream_max_size
 
-
-        if not internal_data.call_mem.get(
-            cls._parser_class(), False
-        ):  # Need to parse HTTP
-            internal_data.call_mem[cls._parser_class()] = True
-            _flush_pending_history(internal_data, cls._parser_class())
-
-            # Setting websocket options if needed to the client parser
-            if internal_data.current_pkt.is_input:
-                ext_opt = internal_data.data_handler_context.get(
-                    f"{cls._parser_class()}_ws_options_client"
-                )
-                if ext_opt is not None and parser._ws_extentions != ext_opt:
-                    parser._ws_extentions = ext_opt
-
-            # Memory size managment
-            if (
-                parser.total_size + len(internal_data.current_pkt.data)
-                > internal_data.stream_max_size
-            ):
-                match internal_data.full_stream_action:
-                    case FullStreamAction.FLUSH:
-                        # Deleting parser and re-creating it
-                        parser.messages.clear()
-                        parser.msg.total_size -= len(parser.msg.stream)
-                        parser.msg.stream = b""
-                        # Whatever the body is at: none yet for a message still in its
-                        # headers — where `len(body)` used to raise, so headers past the cap
-                        # were an exception rather than a flush and the packet failed open.
-                        _flush_body(parser)
-                        print("[WARNING] Flushing stream", flush=True)
-                        if (
-                            parser.total_size + len(internal_data.current_pkt.data)
-                            > internal_data.stream_max_size
-                        ):
-                            parser.reset_data()
-                    case FullStreamAction.REJECT:
-                        raise StreamFullReject()
-                    case FullStreamAction.DROP:
-                        raise StreamFullDrop()
-                    case FullStreamAction.ACCEPT:
-                        raise NotReadyToRun()
-
-            internal_data.call_mem["headers_were_set"] = (
-                parser.msg.headers_complete and not parser.msg.message_complete
-            )  # This information is usefull for building the real object
-
-            try:
-                parser.parse_data(internal_data.current_pkt.data)
-            except Exception as e:
-                # **Met already open, and not yet read a single thing cleanly.** The
-                # datapath says when this filter's state began after its connection did:
-                # a queued filter that started, or was rebuilt, with the connection open,
-                # or new code taking over one. Its first bytes here can be the middle of a
-                # request — the rest of an upload — and llhttp reads that as a malformed
-                # message. It is not one, and judging it as one refused valid uploads in
-                # flight whenever a filter changed (with REJECT), or reported a working
-                # client as "not HTTP" (without). That direction is carried unfiltered
-                # until the connection closes instead. A connection met at the start of
-                # a message parses, is in step from then on, and is judged as usual.
-                if (
-                    internal_data.filter_glob.get("__firegex_joined_late")
-                    and not internal_data.data_handler_context.get(f"{parser_key}_in_step")
-                ):
-                    internal_data.data_handler_context[f"{parser_key}_met_mid_message"] = True
-                    _met_mid_message()
-                    raise NotReadyToRun()
-                action = internal_data.invalid_encoding_action
-                # Said once per connection and direction, and in one line: the parser is
-                # started afresh on the next packet, so traffic it cannot read fails on
-                # every packet — and a traceback each was the whole log, several hundred
-                # times, saying less than this does.
-                told = f"{parser_key}_unreadable_told"
-                if not internal_data.data_handler_context.get(told):
-                    internal_data.data_handler_context[told] = True
-                    print(
-                        f"[warn] [http] this connection's "
-                        f"{'requests' if internal_data.current_pkt.is_input else 'responses'}"
-                        f" are not HTTP this filter can read ({e}): "
-                        + {
-                            ExceptionAction.ACCEPT: "they are carried without its HTTP "
-                            "filters seeing them. FGEX_INVALID_ENCODING_ACTION = "
-                            "ExceptionAction.REJECT refuses such connections instead.",
-                            ExceptionAction.REJECT: "the connection is refused "
-                            "(FGEX_INVALID_ENCODING_ACTION).",
-                            ExceptionAction.DROP: "the packet is dropped "
-                            "(FGEX_INVALID_ENCODING_ACTION).",
-                        }.get(action, "reported as the filter raising."),
-                        flush=True,
-                    )
-                match action:
-                    case ExceptionAction.REJECT:
-                        raise RejectConnection()
-                    case ExceptionAction.DROP:
-                        raise DropPacket()
-                    case ExceptionAction.NOACTION:
-                        raise e
-                    case ExceptionAction.ACCEPT:
-                        raise NotReadyToRun()
-
-            # Read cleanly once: from here on this direction is a stream like any other.
-            internal_data.data_handler_context[f"{parser_key}_in_step"] = True
-
-            if any(msg.decoded_too_large for msg in parser.messages):
-                # Too large once decoded is too large: the operator's answer to a stream
-                # past the cap is the answer here too, rather than a second policy nobody
-                # chose. Flushing has nothing left to throw away, so the message goes on
-                # as it arrived — still encoded, as an encoding this cannot undo would.
-                match internal_data.full_stream_action:
-                    case FullStreamAction.REJECT:
-                        raise StreamFullReject()
-                    case FullStreamAction.DROP:
-                        raise StreamFullDrop()
-                    case FullStreamAction.ACCEPT:
-                        raise NotReadyToRun()
-
-            if parser.should_upgrade and not internal_data.current_pkt.is_input:
-                # Creating ws_option for the client
-                if not internal_data.data_handler_context.get(
-                    f"{cls._parser_class()}_ws_options_client"
-                ):
-                    ext = parser._parse_websocket_ext()
-                    internal_data.data_handler_context[
-                        f"{cls._parser_class()}_ws_options_client"
-                    ] = ext
+        if name not in internal_data.call_mem:
+            internal_data.call_mem[name] = True
+            cls._parse(internal_data, parser, parser_key)
 
         # Once the parsers has been triggered, we can return the object if needed
         if not cls._before_fetch_callable_checks(internal_data):
             raise NotReadyToRun()
 
-        messages_tosend: list[InternalHTTPMessage] = []
-        completed_for_history: list[InternalHTTPMessage] = []
-        for i in range(len(parser.messages)):
-            msg = parser.pop_message()
-            if not cls._save_body() and msg.headers_emitted:
-                completed_for_history.append(msg)
-            else:
-                messages_tosend.append(msg)
-
-        if len(messages_tosend) > 0 or len(completed_for_history) > 0:
-            internal_data.call_mem["headers_were_set"] = (
-                False  # New messages completed so the current message headers were not set in this case
-            )
-
-        if (
-            not internal_data.call_mem["headers_were_set"]
-            and parser.msg.headers_complete
-            and not parser.msg.message_complete
-            and parser.release_message_headers
-        ):
-            # The message still being read, handed over early because its headers are
-            # already known — which is what lets a filter act before a body arrives.
-            #
-            # `not message_complete` is the load-bearing half. `on_message_complete`
-            # appends the finished message to the queue but leaves `parser.msg` pointing
-            # at it, so without this a packet carrying two pipelined messages delivered
-            # the second one twice: once from the queue and once from here. Blocking is
-            # idempotent and survived that, which is why it went unnoticed — anything
-            # that counts did not.
-            parser.msg.headers_emitted = True
-            messages_tosend.append(parser.msg)
-
-        if (
-            parser.release_body_chunks
-            and parser._body_chunk_pending
-            and not parser.msg.message_complete
-            and not any(msg is parser.msg for msg in messages_tosend)
-        ):
-            # A body still arriving, handed over as it does. Identity rather than
-            # equality on the guard: `InternalHTTPMessage` is a dataclass, so `in` would
-            # compare every field of every message to decide something that is a question
-            # about which object this is.
-            messages_tosend.append(parser.msg)
-        parser._body_chunk_pending = False
-
-        if parser._packet_to_stream():
-            messages_tosend.append(
-                parser.msg
-            )  # Also the current message needs to beacase a stream is going on
-
-        req_history_deque, resp_history_deque = _get_history_deques(
-            internal_data, cls._parser_class()
-        )
-        for msg in completed_for_history:
-            _record_in_history(
-                internal_data,
-                cls._parser_class(),
-                parser,
-                msg,
-                internal_data.current_pkt.is_input,
-            )
-
-        messages_to_call = len(messages_tosend)
-
-        if messages_to_call == 0:
+        ready = cls._take_ready(internal_data, parser)
+        if not ready:
             raise NotReadyToRun()
 
-        built_instances = []
-        for msg in messages_tosend:
-            history_snapshot = HttpHistory(
-                list(req_history_deque), list(resp_history_deque)
-            )
+        requests, responses = _get_history_deques(internal_data, name)
+        built = []
+        for msg in ready:
             instance = cls(parser, msg)
-            instance._history = history_snapshot
-            built_instances.append(instance)
+            instance._history = HttpHistory(requests, responses)
+            built.append(instance)
+            _record_in_history(internal_data, name, parser, msg, packet.is_input)
 
-            _record_in_history(
-                internal_data,
-                cls._parser_class(),
-                parser,
-                msg,
-                internal_data.current_pkt.is_input,
-            )
+        result = built[0] if len(built) == 1 else built
+        internal_data.call_mem[f"_fetched_obj_{name}"] = result
+        return result
 
-        if len(built_instances) == 1:
-            res = built_instances[0]
-            internal_data.call_mem[f"_fetched_obj_{cls._parser_class()}"] = res
-            return res
+    @classmethod
+    def _parse(cls, internal_data: DataStreamCtx, parser: InternalCallbackHandler, parser_key: str):
+        """Give the parser the packet at hand, once per packet however many models share it."""
+        _flush_pending_history(internal_data, cls._parser_class())
+        parser.headers_were_set = (
+            parser.msg.headers_complete and not parser.msg.message_complete
+        )
 
-        internal_data.call_mem[f"_fetched_obj_{cls._parser_class()}"] = built_instances
-        return built_instances
+        data = internal_data.current_pkt.data
+        if parser.total_size + len(data) > internal_data.stream_max_size:
+            internal_data.stream_is_full(give_up=f"{parser_key}_carried")
+            print("[WARNING] Flushing stream", flush=True)
+            parser.flush(len(data), internal_data.stream_max_size)
 
+        try:
+            parser.parse_data(data)
+        except Exception as e:
+            cls._could_not_read(internal_data, parser_key, e)
+
+        # Read cleanly once: from here on this direction is a stream like any other.
+        internal_data.data_handler_context[f"{parser_key}_in_step"] = True
+
+        if parser.too_large:
+            # Too large once decoded is too large: the operator's answer to a stream past
+            # the cap is the answer here too, rather than a second policy nobody chose.
+            # Flushing has nothing left to throw away, so the message goes on as it
+            # arrived — still encoded, as an encoding this cannot undo would.
+            internal_data.stream_is_full()
+
+    @staticmethod
+    def _could_not_read(internal_data: DataStreamCtx, parser_key: str, error: Exception):
+        """Raise what is to be done with a packet the parser could not read."""
+        context = internal_data.data_handler_context
+        # **Met already open, and not yet read a single thing cleanly.** The datapath says
+        # when this filter's state began after its connection did: a queued filter that
+        # started, or was rebuilt, with the connection open, or new code taking over one.
+        # Its first bytes here can be the middle of a request — the rest of an upload — and
+        # llhttp reads that as a malformed message. It is not one, and judging it as one
+        # refused valid uploads in flight whenever a filter changed (with REJECT), or
+        # reported a working client as "not HTTP" (without). That direction is carried
+        # unfiltered until the connection closes instead. A connection met at the start of
+        # a message parses, is in step from then on, and is judged as usual.
+        if internal_data.filter_glob.get("__firegex_joined_late") and not context.get(
+            f"{parser_key}_in_step"
+        ):
+            context[f"{parser_key}_carried"] = True
+            _met_mid_message()
+            raise NotReadyToRun()
+
+        action = internal_data.invalid_encoding_action
+        # Said once per connection and direction, and in one line: the parser is started
+        # afresh on the next packet, so traffic it cannot read fails on every packet — and a
+        # traceback each was the whole log, several hundred times, saying less than this does.
+        told = f"{parser_key}_unreadable_told"
+        if not context.get(told):
+            context[told] = True
+            what = "requests" if internal_data.current_pkt.is_input else "responses"
+            then = {
+                ExceptionAction.ACCEPT: "they are carried without its HTTP filters seeing "
+                "them. FGEX_INVALID_ENCODING_ACTION = ExceptionAction.REJECT refuses such "
+                "connections instead.",
+                ExceptionAction.REJECT: "the connection is refused "
+                "(FGEX_INVALID_ENCODING_ACTION).",
+                ExceptionAction.DROP: "the packet is dropped (FGEX_INVALID_ENCODING_ACTION).",
+            }.get(action, "reported as the filter raising.")
+            print(f"[warn] [http] this connection's {what} are not HTTP this filter can read "
+                  f"({error}): {then}", flush=True)
+        match action:
+            case ExceptionAction.REJECT:
+                raise RejectConnection()
+            case ExceptionAction.DROP:
+                raise DropPacket()
+            case ExceptionAction.NOACTION:
+                raise error
+            case _:
+                raise NotReadyToRun()
+
+    @classmethod
+    def _take_ready(
+        cls, internal_data: DataStreamCtx, parser: InternalCallbackHandler
+    ) -> list[InternalHTTPMessage]:
+        """The messages there is something new to show about, oldest first."""
+        ready: list[InternalHTTPMessage] = []
+        finished = parser.pop_all_messages()
+        for msg in finished:
+            if not cls._save_body() and msg.headers_emitted:
+                # Shown at its headers already, which is all this model is about.
+                _record_in_history(
+                    internal_data, cls._parser_class(), parser, msg,
+                    internal_data.current_pkt.is_input,
+                )
+            else:
+                ready.append(msg)
+        if finished:
+            # The message being read now is a later one than the packet found.
+            parser.headers_were_set = False
+
+        # The message still being read. `on_message_complete` leaves `parser.msg` pointing at
+        # the one it finished, so each of the first two asks whether it is still going —
+        # without which a packet carrying two pipelined messages delivered the second twice.
+        # Blocking is idempotent and survived that; anything that counts did not.
+        current = parser.msg
+        arriving = current.headers_complete and not current.message_complete
+        if arriving and parser.release_message_headers and not parser.headers_were_set:
+            # Handed over early because its headers are already known, which is what lets a
+            # filter act before a body arrives.
+            current.headers_emitted = True
+            ready.append(current)
+        elif arriving and parser._body_chunk_pending and parser.release_body_chunks:
+            ready.append(current)
+        elif parser._packet_to_stream() and not any(msg is current for msg in ready):
+            # Identity rather than equality: `InternalHTTPMessage` is a dataclass, so `in`
+            # would compare every field of every message.
+            ready.append(current)
+        parser._body_chunk_pending = False
+        return ready
 
 
 class HttpRequest(InternalBasicHttpMetaClass):
@@ -1109,12 +1121,14 @@ class HttpRequest(InternalBasicHttpMetaClass):
     This data handler will be called twice, first with the headers complete, and second with the body complete
     """
 
+    _repr_first = ("method",)
+
     @staticmethod
     def _before_fetch_callable_checks(internal_data: DataStreamCtx):
         return internal_data.current_pkt.is_input
 
     @property
-    def method(self) -> bytes:
+    def method(self) -> str:
         """Method of the request"""
         return self._message.method
 
@@ -1122,15 +1136,14 @@ class HttpRequest(InternalBasicHttpMetaClass):
     def _parser_class() -> str:
         return "http_module"
 
-    def __repr__(self):
-        return f"<HttpRequest method={self.method} url={self.url} headers={self.headers} body=[{0 if not self.body else len(self.body)} bytes] http_version={self.http_version} keep_alive={self.keep_alive} should_upgrade={self.should_upgrade} headers_complete={self.headers_complete} message_complete={self.message_complete} content_length={self.content_length} stream={self.stream} ws_stream={self.ws_stream}>"
-
 
 class HttpResponse(InternalBasicHttpMetaClass):
     """
     HTTP Response handler
     This data handler will be called twice, first with the headers complete, and second with the body complete
     """
+
+    _repr_first = ("status_code", "status_phrase")
 
     @staticmethod
     def _before_fetch_callable_checks(internal_data: DataStreamCtx):
@@ -1161,9 +1174,6 @@ class HttpResponse(InternalBasicHttpMetaClass):
     def _parser_class() -> str:
         return "http_module"
 
-    def __repr__(self):
-        return f"<HttpResponse status_code={self.status_code} status_phrase={self.status_phrase!r} url={self.url} headers={self.headers} body=[{0 if not self.body else len(self.body)} bytes] http_version={self.http_version} keep_alive={self.keep_alive} should_upgrade={self.should_upgrade} headers_complete={self.headers_complete} message_complete={self.message_complete} content_length={self.content_length} stream={self.stream} ws_stream={self.ws_stream}>"
-
 
 class HttpFullRequest(HttpRequest):
     """
@@ -1175,15 +1185,9 @@ class HttpFullRequest(HttpRequest):
     def _should_release_message_headers(cls) -> bool:
         return False
 
-    def _contructor_hook(self):
-        self._parser.release_message_headers = False
-
     @staticmethod
     def _parser_class() -> str:
         return "http_full"
-
-    def __repr__(self):
-        return f"<HttpFullRequest method={self.method} url={self.url} headers={self.headers} body=[{0 if not self.body else len(self.body)} bytes] http_version={self.http_version} keep_alive={self.keep_alive} should_upgrade={self.should_upgrade} headers_complete={self.headers_complete} message_complete={self.message_complete} content_length={self.content_length} stream={self.stream} ws_stream={self.ws_stream}>"
 
 
 class HttpFullResponse(HttpResponse):
@@ -1196,15 +1200,9 @@ class HttpFullResponse(HttpResponse):
     def _should_release_message_headers(cls) -> bool:
         return False
 
-    def _contructor_hook(self):
-        self._parser.release_message_headers = False
-
     @staticmethod
     def _parser_class() -> str:
         return "http_full"
-
-    def __repr__(self):
-        return f"<HttpFullResponse status_code={self.status_code} status_phrase={self.status_phrase!r} url={self.url} headers={self.headers} body=[{0 if not self.body else len(self.body)} bytes] http_version={self.http_version} keep_alive={self.keep_alive} should_upgrade={self.should_upgrade} headers_complete={self.headers_complete} message_complete={self.message_complete} content_length={self.content_length} stream={self.stream} ws_stream={self.ws_stream}>"
 
 
 
@@ -1217,9 +1215,6 @@ class HttpRequestHeader(HttpRequest):
     @classmethod
     def _save_body(cls) -> bool:
         return False
-
-    def _contructor_hook(self):
-        self._parser.save_body = False
 
     @staticmethod
     def _parser_class() -> str:
@@ -1235,9 +1230,6 @@ class HttpResponseHeader(HttpResponse):
     @classmethod
     def _save_body(cls) -> bool:
         return False
-
-    def _contructor_hook(self):
-        self._parser.save_body = False
 
     @staticmethod
     def _parser_class() -> str:
@@ -1363,11 +1355,8 @@ class GrpcMessage(InternalBasicHttpMetaClass):
     def _should_release_body_chunks(cls) -> bool:
         return True
 
-    def _contructor_hook(self):
-        self._parser.release_message_headers = False
-        self._parser.release_body_chunks = True
-        self._frame: GrpcFrame | None = None
-        self._is_input: bool = True
+    _frame: GrpcFrame | None = None
+    _is_input: bool = True
 
     @classmethod
     def _fetch_packet(cls, internal_data: DataStreamCtx):

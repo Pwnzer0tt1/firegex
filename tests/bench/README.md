@@ -13,8 +13,8 @@ most of this page is about. `pytest` does not collect this directory.
 | `results_plotter.py` | redraws the SVGs in `results/` from the CSVs beside them |
 
 These need more than the tests do — the `bench` group of `../pyproject.toml`
-(`pip3 install --group ../pyproject.toml:bench` from here, pip 25.1 or later), and `iperf3`
-itself installed as a package because the python binding links against it.
+(`pip3 install --group ../pyproject.toml:bench` from here, pip 25.1 or later) — and
+`benchmark.py` runs the `iperf3` program, which the system's package manager installs.
 
 # Running a benchmark
 
@@ -245,7 +245,7 @@ for (int i=0; i<50000; i++){
 > were folded into `services` — what `nfproxy` did is now the **pyfilters** filter kind.
 > A benchmark that cannot be run is not tooling, so only the numbers are kept, under the
 > names they were recorded with rather than names anything still answers to. The current
-> equivalent of this comparison is [By network layer](#by-network-layer) above.
+> equivalent of this comparison is [By version and thread count](#by-version-and-thread-count) above.
 
 The code under test matched this pattern with Python's `re` module:
 

@@ -19,8 +19,10 @@ filter attached to it would never run.
 """
 
 import asyncio
+import codecs
 import json
 import os
+import socket
 import sys
 import time
 import traceback
@@ -31,7 +33,7 @@ from modules.services.models import (KIND, L4, PROTO, TRANSPORT, UPSTREAM, Filte
 from modules.services.nftables import (MAX_CHAIN_POSITIONS, NoRelayAddress,
                                        interface_addresses, service_at, udp_relay_host,
                                        udp_relay_key, udp_relay_slot)
-from utils import DEBUG, nicenessify
+from utils import DEBUG, get_interface_ips, nicenessify
 
 MODULES_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 
@@ -210,22 +212,21 @@ def announcement(srv, addr) -> Announcement | None:
 class Transport:
     """What a network layer has to be able to do."""
 
-    def __init__(self, srv, on_block=None, on_output=None, on_exception=None, on_engine=None,
+    def __init__(self, srv, on_block=None, on_exception=None, on_engine=None,
                  on_over_limit=None, on_died=None):
         self.srv = srv
-        # Called with the id of whatever refused a connection — a regex rule id, or a
-        # filter id for a pyfilter. Counters live in the database, which is the
+        # Called with the id of whatever refused a connection — a regex rule id, or
+        # `<filter>/<function>` for a pyfilter. Counters live in the database, which is the
         # manager's business, not ours.
         self.on_block = on_block
-        #: Whatever the user's own code printed.
-        self.on_output = on_output
         self.on_exception = on_exception
         #: What the datapath has seen and refused, in connections. Only the layers that
         #: work in connections report it; the rest leave it empty and the kernel's
         #: packet counters answer instead.
         self.counters: dict = {}
-        #: Whatever the datapath says about itself. Forwarded rather than swallowed:
-        #: these are the lines that say a filter lost its say or a fallback happened.
+        #: Whatever the datapath says about itself, and whatever the user's code prints.
+        #: Forwarded rather than swallowed: these are the lines that say a filter lost its
+        #: say or a fallback happened.
         self.on_engine = on_engine
         #: Called with how many *more* connections the limit has turned away since the
         #: last report. The engine's own counter resets when it restarts, so somebody
@@ -241,8 +242,6 @@ class Transport:
         #: than on the one layer that has a listener, so a caller asking a transport
         #: what it can accept gets an answer instead of an AttributeError.
         self.is_dual_stack: bool = False
-        self.process: asyncio.subprocess.Process | None = None
-        self._stderr_pump: asyncio.Task | None = None
 
     @classmethod
     def check(cls, srv, chain: list[ChainLink]) -> None:
@@ -295,92 +294,202 @@ class Transport:
         """
         await self.stop()
         if then:
-            then()
-
-    async def _kill(self):
-        if self.process and self.process.returncode is None:
-            self.process.kill()
-            await self.process.wait()
-        self.process = None
+            await then()
 
     def _emit_block(self, rule_id: str):
         if self.on_block:
             self.on_block(rule_id)
 
-    def _pump_stderr(self, stream) -> asyncio.Task | None:
-        """Forward the datapath's own diagnostics line by line.
-
-        The last `[fatal]` is kept as well as forwarded, because a datapath that dies
-        during startup is reported by whatever was waiting for its handshake — and
-        "did not report a listening port" is the symptom, while the line it printed on
-        the way down is the reason. Kept on the *owner* rather than per process, which is
-        what lets the NFQUEUE stages use it too: they pump their stderr through here and
-        had the identical problem, a timeout reported as a missing queue number while the
-        binary had already said why it was going.
-        """
-        if stream is None or not self.on_engine:
-            return None
-
-        async def run():
-            try:
-                while True:
-                    line = await stream.readline()
-                    if not line:
-                        return
-                    text = line.decode(errors="replace")
-                    if "[fatal]" in text:
-                        self._last_fatal = text.split("[fatal]", 1)[1].strip()
-                    # The worker marks a filter that raised, because the verdict it sends
-                    # back is an ordinary ACCEPT and the engine cannot tell that apart
-                    # from a filter that agreed. The traceback beside this line says which
-                    # filter and where; this is what says the traffic went through
-                    # unfiltered, and it is the same sentence the queued layer's
-                    # `EXCEPTION` produces.
-                    if PYWORKER_EXCEPTION_MARK in text:
-                        # A protocol token, like `BLOCKED <id>` on the other channel:
-                        # it is turned into the sentence an operator reads and is not
-                        # forwarded raw, or the log would carry both.
-                        if self.on_exception:
-                            self.on_exception(self.srv.id)
-                        continue
-                    self.on_engine(text)
-            except (asyncio.CancelledError, asyncio.IncompleteReadError):
-                pass
-            except Exception:
-                traceback.print_exc()
-
-        return asyncio.create_task(run())
-
-    def _abandon(self, process, what: str, command: str, waited: float) -> None:
-        """Give up on a datapath process that stopped answering its control channel.
-
-        Killed rather than waited on further, because its answer may still come — and it
-        would then be read as the answer to the next command, and every command after that
-        would be told what the one before it got. Killed **without** being marked stopped,
-        so its watchdog reports it and the service is rebuilt from the saved configuration:
-        what was applied, if anything, cannot be known from here.
-        """
+    def _say(self, line: str) -> None:
         if self.on_engine:
-            self.on_engine(f"[error] [backend] {what} did not acknowledge {command} within "
-                           f"{waited:.0f}s; restarting it")
-        if process is not None and process.returncode is None:
-            process.kill()
+            self.on_engine(line)
+
+
+#: The longest line of a datapath's output worth keeping. A filter printing a whole body
+#: is one line of megabytes, and the log holds five hundred of them.
+LINE_LIMIT = 4096
+
+
+async def _lines(stream: asyncio.StreamReader, limit: int | None = None):
+    """Whole lines of a process's output, decoded across reads.
+
+    Not `readline()`, which raises on a line of more than 64 KiB: one `print(packet.data)`
+    of a large body ended whoever was reading, the pipe filled behind it, and the process
+    stopped at its next write — taking the traffic it carried with it.
+    """
+    decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+    pending, cut = "", 0
+
+    def shown(line: str) -> str:
+        lost = cut + len(line) - limit if limit else 0
+        return f"{line[:limit]} … ({lost} more characters)" if lost > 0 else line
+
+    while data := await stream.read(1 << 16):
+        *lines, pending = (pending + decoder.decode(data)).split("\n")
+        for line in lines:
+            yield shown(line)
+            cut = 0
+        if limit and len(pending) > limit:
+            cut += len(pending) - limit
+            pending = pending[:limit]
+    if pending:
+        yield shown(pending)
+
+
+class _Datapath:
+    """One datapath process, and the conversation with it.
+
+    What the two layers that run one have in common: a process that says one line when it is
+    ready, answers each command with one `ACK`, talks about itself on another stream — and
+    has to be missed when it dies, because the nftables rules outlive it.
+    """
+
+    def __init__(self, label: str, owner: Transport):
+        #: What it is called wherever the operator reads about it.
+        self.label = label
+        self.owner = owner
+        self.process: asyncio.subprocess.Process | None = None
+        self._tasks: list[asyncio.Task] = []
+        self._ack: asyncio.Future | None = None
+        self._cmd_lock = asyncio.Lock()
+        #: Said by whoever stops it, so the watchdog can tell a shutdown we asked for from
+        #: one we did not. Without the distinction every ordinary stop looks like a crash.
+        self._stopped = False
+        #: The last `[fatal]` line it printed: why it is not there any more.
+        self._last_fatal: str | None = None
+
+    async def _spawn(self, binary: str, env: dict[str, str], **pipes) -> None:
+        self.process = await asyncio.create_subprocess_exec(
+            binary, stdout=asyncio.subprocess.PIPE, **pipes,
+            env={**os.environ, "NTHREADS": os.getenv("NTHREADS", "1"), **env},
+        )
+        nicenessify(-10, self.process.pid)
+
+    def _in_background(self, *work) -> None:
+        self._tasks += [asyncio.create_task(each) for each in work]
+
+    async def _first_line(self, reader: asyncio.StreamReader, word: str) -> list[str]:
+        """What follows `word` on the next line, which is what it owes while starting."""
+        try:
+            line = (await asyncio.wait_for(reader.readuntil(), timeout=ACK_TIMEOUT)).decode()
+        except (TimeoutError, asyncio.IncompleteReadError) as e:
+            raise Exception(await self._died_because(f"{self.label} would not start")) from e
+        said, *rest = line.split() or [""]
+        if said != word:
+            raise Exception(f"unexpected output from {self.label}: {line.strip()!r}")
+        return rest
 
     async def _died_because(self, fallback: str) -> str:
         """What to tell the operator when the datapath would not come up.
 
-        A moment first: stdout closing is what wakes the caller, and the reason was
-        written to stderr, so the two arrive in that order often enough to matter.
+        "Did not report a listening port" is the symptom; the line it printed on the way
+        down is the reason. A moment first: stdout closing is what wakes the caller, and the
+        reason was written to stderr, so the two arrive in that order often enough to matter.
         """
         for _ in range(10):
-            if getattr(self, "_last_fatal", None):
-                break
+            if self._last_fatal:
+                return f"{fallback}: {self._last_fatal}"
             await asyncio.sleep(0.05)
-        reason = getattr(self, "_last_fatal", None)
-        return f"{fallback}: {reason}" if reason else fallback
+        return fallback
+
+    async def _watch(self) -> None:
+        """Notice it dying, which nothing else here does.
+
+        A crashed interceptor used to leave a service that reported itself as active and
+        filtered nothing, and a crashed engine — killed by the OOM killer under a flood,
+        say — one where every client got a reset from a port nobody listened on.
+        """
+        returncode = await self.process.wait()
+        if not self._stopped:
+            self._died(returncode)
+
+    def _died(self, returncode: int) -> None:
+        if self.owner.on_died:
+            self.owner.on_died(self.label, returncode)
+
+    async def _pump(self, stream: asyncio.StreamReader) -> None:
+        """Forward what it says about itself, and what the user's code prints beside it."""
+        async for line in _lines(stream, LINE_LIMIT):
+            if "[fatal]" in line:
+                self._last_fatal = line.split("[fatal]", 1)[1].strip()
+            if PYWORKER_EXCEPTION_MARK in line:
+                # The worker marks a filter that raised, because the verdict it sends back is
+                # an ordinary ACCEPT and the engine cannot tell that apart from a filter that
+                # agreed. A protocol token, like `BLOCKED <id>` on the other channel: it is
+                # turned into the sentence the queued layer's `EXCEPTION` produces and is not
+                # forwarded, or the log would carry both.
+                if self.owner.on_exception:
+                    self.owner.on_exception(self.owner.srv.id)
+                continue
+            self.owner._say(line)
+
+    async def _read_events(self, reader: asyncio.StreamReader) -> None:
+        async for line in _lines(reader):
+            if DEBUG:
+                print(f"[{self.owner.srv.name}/{self.label}] {line}")
+            word, _, rest = line.strip().partition(" ")
+            try:
+                if word == "ACK":
+                    self._answer(rest.upper().startswith("OK"), rest)
+                else:
+                    self._on_event(word, rest)
+            except Exception:
+                traceback.print_exc()
+        # Nobody is left to answer whatever is still being asked.
+        self._answer(False, "it exited")
+
+    def _answer(self, ok: bool, detail: str) -> None:
+        if self._ack and not self._ack.done():
+            self._ack.set_result((ok, detail))
+
+    def _on_event(self, word: str, rest: str) -> None:
+        raise NotImplementedError
+
+    async def _command(self, writer, payload: bytes, what: str,
+                       waited: float = ACK_TIMEOUT) -> None:
+        """One command, and the acknowledgement it is owed.
+
+        A refusal is an error for the operator and nothing more: every one of these processes
+        goes on enforcing what it had, so a rejected edit costs a message rather than the
+        protection. No answer is different. What was applied, if anything, cannot be known
+        from here, and an answer still on its way would be read as the answer to the next
+        command. So the process is killed, **without** being marked stopped: its watchdog
+        reports it, and the service is rebuilt from the saved configuration.
+        """
+        async with self._cmd_lock:
+            if not self.process or self.process.returncode is not None:
+                # Said, rather than passed over: returning quietly made an edit look applied
+                # to a process that was not there to apply it.
+                raise Exception(f"{self.label} is not running")
+            self._ack = asyncio.get_running_loop().create_future()
+            try:
+                writer.write(payload)
+                await writer.drain()
+                ok, detail = await asyncio.wait_for(self._ack, timeout=waited)
+            except TimeoutError:
+                self.owner._say(f"[error] [backend] {self.label} did not acknowledge {what} "
+                                f"within {waited:.0f}s; restarting it")
+                if self.process.returncode is None:
+                    self.process.kill()
+                raise Exception(f"{self.label} did not acknowledge {what}") from None
+            finally:
+                self._ack = None
+        if not ok:
+            raise Exception(f"{self.label} rejected {what}: {detail}")
+
+    async def _end(self) -> None:
+        """Kill it, on purpose, and stop listening to it."""
+        self._stopped = True
+        for task in self._tasks:
+            task.cancel()
+        self._tasks = []
+        if self.process and self.process.returncode is None:
+            self.process.kill()
+            await self.process.wait()
+        self.process = None
 
 
-class _QueueStage:
+class _QueueStage(_Datapath):
     """One filter, in one NFQUEUE binary, at one position in the chain.
 
     The two binaries fuse transport and filter — `cppregex` is NFQUEUE plus hyperscan,
@@ -390,212 +499,91 @@ class _QueueStage:
     """
 
     def __init__(self, srv, link: ChainLink, owner: "NfqueueTransport"):
+        super().__init__(f"the {link.filter.name} interceptor", owner)
         self.srv = srv
         self.link = link
-        self.owner = owner
-        self.process: asyncio.subprocess.Process | None = None
         self.queue_num: int | None = None
-        self._reader_task: asyncio.Task | None = None
-        self._output_task: asyncio.Task | None = None
-        self._ack: asyncio.Future | None = None
-        self._cmd_lock = asyncio.Lock()
+        #: Where commands go: `cppregex` takes them on stdin, `cpproxy` on a socket.
+        self._control = None
         self._sock_path: str | None = None
         self._sock_server: asyncio.Server | None = None
-        self._sock_reader: asyncio.StreamReader | None = None
-        self._sock_writer: asyncio.StreamWriter | None = None
-        self._sock_ready = asyncio.Event()
         #: Which rule id each pattern code stands for, for block attribution. A Python
         #: stage reports the function's own name instead, which needs no table.
         self._codes: dict[str, str] = {}
-        #: Set by `stop()`, so the watchdog can tell a shutdown we asked for from one we
-        #: did not. Without the distinction every ordinary stop looks like a crash.
-        self._stopped = False
-        self._watchdog: asyncio.Task | None = None
         #: What this process last acknowledged, so an edit elsewhere in the chain does
         #: not send it the same filters again. See `reload`.
         self._in_force: bytes | None = None
 
     async def start(self) -> int:
-        if self.link.kind == KIND.PYFILTER:
-            self.queue_num = await self._start_cpproxy()
-        else:
-            self.queue_num = await self._start_cppregex()
-        self._watchdog = asyncio.create_task(self._watch())
+        events = await (self._start_cpproxy() if self.link.kind == KIND.PYFILTER
+                        else self._start_cppregex())
+        self.queue_num = int((await self._first_line(events, "QUEUE"))[0])
+        self._in_background(self._read_events(events), self._watch())
         await self.reload(self.link)
         return self.queue_num
 
-    async def _watch(self):
-        """Notice the binary dying, which nothing else here does.
+    @property
+    def _env(self) -> dict[str, str]:
+        return {"FIREGEX_NFQUEUE_FAIL_OPEN": "1" if self.srv.fail_open else "0"}
 
-        The reader task sees EOF on stdout and returns, which is indistinguishable from a
-        clean shutdown, so a crashed interceptor used to leave a service that reports
-        itself as active and filters nothing — its rules still pointing traffic at a queue
-        with no reader behind it.
-        """
-        try:
-            returncode = await self.process.wait()
-        except asyncio.CancelledError:
-            return
-        if self._stopped:
-            return  # we killed it ourselves
-        self.owner._stage_died(self.link.filter.name, returncode)
-
-    # --- cppregex: config on stdin, events on stdout --------------------------
-
-    async def _start_cppregex(self) -> int:
-        self.process = await asyncio.create_subprocess_exec(
+    async def _start_cppregex(self) -> asyncio.StreamReader:
+        """Config on stdin, events on stdout. Returns where its events are read."""
+        await self._spawn(
             CPPREGEX,
-            stdout=asyncio.subprocess.PIPE,
-            stdin=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            env=dict(
-                os.environ,
-                **{
-                    "MATCH_MODE": "stream" if self.srv.proto == "tcp" else "block",
-                    "NTHREADS": os.getenv("NTHREADS", "1"),
-                    "FIREGEX_NFQUEUE_FAIL_OPEN": "1" if self.srv.fail_open else "0",
-                },
-            ),
+            {**self._env, "MATCH_MODE": "stream" if self.srv.proto == "tcp" else "block"},
+            stdin=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
         )
-        nicenessify(-10, self.process.pid)
-        self._output_task = self.owner._pump_stderr(self.process.stderr)
-        queue = await self._read_queue_number(self.process.stdout)
-        self._reader_task = asyncio.create_task(self._read_events(self.process.stdout))
-        return queue
+        self._in_background(self._pump(self.process.stderr))
+        self._control = self.process.stdin
+        return self.process.stdout
 
-    # --- cpproxy: config and events over a unix socket ------------------------
-
-    async def _start_cpproxy(self) -> int:
+    async def _start_cpproxy(self) -> asyncio.StreamReader:
+        """Config and events over a unix socket, which leaves stdout to the user's code."""
         self._sock_path = f"/tmp/firegex_service_{self.srv.id}_{self.link.id}.sock"
         if os.path.exists(self._sock_path):
             os.remove(self._sock_path)
-        self._sock_ready.clear()
-        self._sock_server = await asyncio.start_unix_server(
-            self._accept_worker, path=self._sock_path
-        )
-        self.process = await asyncio.create_subprocess_exec(
+        connected = asyncio.get_running_loop().create_future()
+
+        async def accept(reader, writer):
+            if connected.done():
+                writer.close()  # only ever one connection; a second is not ours
+            else:
+                connected.set_result((reader, writer))
+
+        self._sock_server = await asyncio.start_unix_server(accept, path=self._sock_path)
+        await self._spawn(
             CPPROXY,
-            stdin=asyncio.subprocess.DEVNULL,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.STDOUT,
-            env=dict(
-                os.environ,
-                **{
-                    "NTHREADS": os.getenv("NTHREADS", "1"),
-                    "FIREGEX_NFQUEUE_FAIL_OPEN": "1" if self.srv.fail_open else "0",
-                    "FIREGEX_NFPROXY_SOCK": self._sock_path,
-                    # How many UDP flows keep a filter's state at once: the service's own
-                    # limit, 0 for none. Only datagrams need it — a TCP stream's state
-                    # goes when the stream closes.
-                    "FIREGEX_MAX_FLOWS": str(self.srv.max_connections),
-                },
-            ),
+            {
+                **self._env,
+                "FIREGEX_CONTROL_SOCK": self._sock_path,
+                # How many UDP flows keep a filter's state at once: the service's own
+                # limit, 0 for none. Only datagrams need it — a TCP stream's state
+                # goes when the stream closes.
+                "FIREGEX_MAX_FLOWS": str(self.srv.max_connections),
+            },
+            stdin=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.STDOUT,
         )
-        nicenessify(-10, self.process.pid)
         # Whatever the user's Python prints is theirs to see, so it is forwarded rather
         # than swallowed — a filter that is silently doing nothing is the hardest kind
         # to debug during a competition.
-        self._output_task = asyncio.create_task(self._pump_output())
+        self._in_background(self._pump(self.process.stdout))
         try:
-            async with asyncio.timeout(ACK_TIMEOUT):
-                await self._sock_ready.wait()
-                queue = await self._read_queue_number(self._sock_reader)
-        except (asyncio.TimeoutError, TimeoutError) as e:
-            reason = await self.owner._died_because("the nfqueue binary would not start")
-            await self.stop()
-            raise Exception(reason) from e
-        self._reader_task = asyncio.create_task(self._read_events(self._sock_reader))
-        return queue
+            events, self._control = await asyncio.wait_for(connected, timeout=ACK_TIMEOUT)
+        except TimeoutError as e:
+            raise Exception(await self._died_because(f"{self.label} would not start")) from e
+        return events
 
-    async def _accept_worker(self, reader, writer):
-        if self._sock_reader or self._sock_writer:
-            writer.close()  # only ever one connection; a second is not ours
-            return
-        self._sock_reader, self._sock_writer = reader, writer
-        self._sock_ready.set()
+    def _died(self, returncode: int) -> None:
+        self.owner._stage_died(self.label, returncode)
 
-    async def _pump_output(self):
-        import codecs
-
-        # Whole lines only, decoded across reads: a line cut at a read boundary was two
-        # log entries, and a character cut there was two replacement marks.
-        decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
-        pending = ""
-        try:
-            while True:
-                data = await self.process.stdout.read(10 * 1024)
-                if not data:
-                    break
-                *lines, pending = (pending + decoder.decode(data)).split("\n")
-                self._forward_output(lines)
-        except (asyncio.CancelledError, asyncio.IncompleteReadError):
-            pass
-        except Exception:
-            traceback.print_exc()
-        if pending:
-            self._forward_output([pending])
-
-    def _forward_output(self, lines: list[str]) -> None:
-        """The binary's own diagnostics share this pipe with whatever the user's code prints.
-
-        So both go through the classifier the other datapaths' stderr goes through, which
-        reads a line's tag for its level, a traceback as an error, and an untagged line as
-        the user's own output. They used to go in as the user's output, all of them:
-        `[error]` lines and the traceback of a filter that raised were grey text among the
-        prints, where a warning is looked for and not found.
-        """
-        for line in lines:
-            # The reason it gives for dying is read here or not at all — and without it a
-            # stage that would not start was reported as merely "would not start", with
-            # the sentence that said why sitting in the log.
-            if "[fatal]" in line:
-                self.owner._last_fatal = line.split("[fatal]", 1)[1].strip()
-        text = "\n".join(lines)
-        if not text.strip():
-            return
-        if self.owner.on_engine:
-            self.owner.on_engine(text)
-        elif self.owner.on_output:
-            self.owner.on_output(self.srv.id, text)
-
-    # --- shared ---------------------------------------------------------------
-
-    async def _read_queue_number(self, reader: asyncio.StreamReader) -> int:
-        try:
-            line = (await asyncio.wait_for(reader.readuntil(), timeout=ACK_TIMEOUT)).decode()
-        except (asyncio.TimeoutError, asyncio.IncompleteReadError) as e:
-            reason = await self.owner._died_because("the nfqueue binary would not start")
-            await self.stop()
-            raise Exception(reason) from e
-        if not line.startswith("QUEUE "):
-            await self.stop()
-            raise Exception(f"unexpected output from the nfqueue binary: {line.strip()!r}")
-        return int(line.split()[1])
-
-    async def _read_events(self, reader: asyncio.StreamReader):
-        try:
-            while True:
-                line = (await reader.readuntil()).decode().strip()
-                if DEBUG:
-                    print(f"[{self.srv.name}/{self.link.filter.name}] {line}")
-                if line.startswith("BLOCKED "):
-                    code = line.split()[1]
-                    if self.link.kind == KIND.PYFILTER:
-                        # The function that decided, as `<filter>/<function>`: the one
-                        # token both network layers report.
-                        self.owner._emit_block(f"{self.link.id}/{code}")
-                    else:
-                        self.owner._emit_block(self._codes.get(code, self.link.id))
-                elif line.startswith("EXCEPTION") and self.owner.on_exception:
-                    self.owner.on_exception(self.srv.id)
-                elif line.startswith("ACK "):
-                    rest = line[4:].strip()
-                    if self._ack and not self._ack.done():
-                        self._ack.set_result((rest.upper().startswith("OK"), rest))
-        except (asyncio.CancelledError, asyncio.IncompleteReadError):
-            pass
-        except Exception:
-            traceback.print_exc()
+    def _on_event(self, word: str, rest: str) -> None:
+        if word == "BLOCKED":
+            # For Python the function that decided, as `<filter>/<function>`: the one token
+            # both network layers report.
+            self.owner._emit_block(f"{self.link.id}/{rest}" if self.link.kind == KIND.PYFILTER
+                                   else self._codes.get(rest, self.link.id))
+        elif word == "EXCEPTION" and self.owner.on_exception:
+            self.owner.on_exception(self.srv.id)
 
     async def reload(self, link: ChainLink) -> None:
         self.link = link
@@ -611,7 +599,7 @@ class _QueueStage:
         # changed in a filter they have nothing to do with.
         if payload == self._in_force:
             return
-        await self._push(payload)
+        await self._command(self._control, payload, "the filters", LOAD_TIMEOUT)
         self._in_force = payload
 
     def _regex_payload(self, regexes: list[Regex]) -> bytes:
@@ -669,61 +657,15 @@ class _QueueStage:
         # leftover as an absurd size and exited.
         return len(body).to_bytes(4, byteorder="big") + body
 
-    async def _push(self, payload: bytes):
-        async with self._cmd_lock:
-            self._ack = asyncio.get_running_loop().create_future()
-            if self._sock_writer:
-                self._sock_writer.write(payload)
-                await self._sock_writer.drain()
-            elif self.process and self.process.stdin:
-                self.process.stdin.write(payload)
-                await self.process.stdin.drain()
-            else:
-                raise Exception("the nfqueue binary is not running")
-            try:
-                ok, detail = await asyncio.wait_for(self._ack, timeout=LOAD_TIMEOUT)
-            except asyncio.TimeoutError:
-                # Whether it took the new filters or is still at it cannot be known now, and
-                # an answer arriving later would be read as the answer to the next push. So
-                # it is killed *without* being marked stopped: the watchdog reports it and
-                # the service is rebuilt from what the database says — which, after an edit
-                # that was refused, is what it said before. At start the caller stops every
-                # stage anyway.
-                self.owner._abandon(self.process, f"the {self.link.filter.name} interceptor",
-                                    "the filters", LOAD_TIMEOUT)
-                raise Exception("the nfqueue binary did not acknowledge the filters")
-            finally:
-                self._ack = None
-            if not ok:
-                # Not fatal, and it must not be made so: both binaries answer `ACK FAIL` with
-                # the filters they had still in force. This used to stop the stage, which
-                # during an edit left a service reported active with nothing reading its
-                # queue — unfiltered where it fails open, silent where it does not — and
-                # stopped on purpose, so the watchdog had nothing to say about it.
-                raise Exception(f"the nfqueue binary rejected the filters: {detail}")
-
     async def stop(self) -> None:
-        # Said before anything is torn down, or the watchdog wakes on the kill below and
-        # reports a crash we asked for.
-        self._stopped = True
-        if self._watchdog and self._watchdog is not asyncio.current_task():
-            self._watchdog.cancel()
-        self._watchdog = None
-        for task in (self._reader_task, self._output_task):
-            if task:
-                task.cancel()
-        self._reader_task = self._output_task = None
         if self._sock_server:
             self._sock_server.close()
             self._sock_server = None
-        self._sock_reader = self._sock_writer = None
-        if self._sock_path and os.path.exists(self._sock_path):
-            os.remove(self._sock_path)
-        self._sock_path = None
-        if self.process and self.process.returncode is None:
-            self.process.kill()
-            await self.process.wait()
-        self.process = None
+            if self._control:
+                self._control.close()
+            if os.path.exists(self._sock_path):
+                os.remove(self._sock_path)
+        await self._end()
         self.queue_num = None
 
 
@@ -732,8 +674,7 @@ class NfqueueTransport(Transport):
 
     Nothing is terminated, so the protected service sees the original connection with no
     help from us, and `NFQA_CFG_F_FAIL_OPEN` plus the `bypass` flag on the nft rule mean
-    traffic keeps flowing if a filter dies. The price is that a payload cannot be
-    rewritten without desynchronising the stream.
+    traffic keeps flowing if a filter dies, for a service that asked to fail open.
 
     A chain here is a chain of *processes*, one per filter, each with its own queue and
     its own pair of base chains. A packet a filter accepts carries on to the next base
@@ -794,9 +735,6 @@ class NfqueueTransport(Transport):
                 f"and this service has {len(active)} active. Deactivate some, or move it "
                 f"to the proxy transport, which walks the chain inside one process."
             )
-        # There used to be a third refusal here, for patterns that rewrote the traffic
-        # rather than blocking it. Nothing rewrites any more — on either layer — so
-        # there is nothing left to refuse: see the note on ACTION in `models.py`.
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -847,7 +785,7 @@ class NfqueueTransport(Transport):
             await stage.stop()
         self.stages = []
 
-    def _stage_died(self, filter_name: str, returncode: int):
+    def _stage_died(self, label: str, returncode: int):
         """One of the chain's processes is gone and nobody asked it to go.
 
         Reported once per shutdown: the stages share a service, so a chain of four that
@@ -857,7 +795,7 @@ class NfqueueTransport(Transport):
             return
         self._reported_death = True
         if self.on_died:
-            self.on_died(f"the {filter_name} interceptor", returncode)
+            self.on_died(label, returncode)
 
 
 class _EmptyFilter:
@@ -873,20 +811,19 @@ class _EmptyFilter:
 
 def supports_ipv6() -> bool:
     try:
-        import socket
         with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as s:
             s.bind(("::", 0))
             return True
-    except Exception:
+    except OSError:
         return False
 
 
-class ProxyTransport(Transport):
+class ProxyTransport(Transport, _Datapath):
     """The connection is terminated and reopened towards the service.
 
-    That buys the whole chain: filters run in the order the operator set, a rewrite is
-    exact because we own both halves, reassembly is the kernel's problem, and a slow
-    filter slows the sender instead of dropping packets. What it costs is the kernel's
+    That buys the whole chain: filters run in the order the operator set inside one
+    process, reassembly is the kernel's problem, and a slow filter slows the sender
+    instead of dropping packets. What it costs is the kernel's
     fail-open backstop, which the engine rebuilds by hand — a filter that panics, hangs
     or crashes loses its say and the traffic keeps moving.
 
@@ -900,35 +837,25 @@ class ProxyTransport(Transport):
     @classmethod
     def check(cls, srv, chain: list[ChainLink]) -> None:
         super().check(srv, chain)
-        if srv.carries(L4.UDP):
-            from utils import get_interface_ips, is_ip_parse
-            # Only the addresses that need a relay of their own. On an `http` service
-            # those are its QUIC ones, sitting beside TCP addresses that need nothing of
-            # the sort — which is why this asks the address rather than the service.
-            for addr in srv.udp_addresses:
-                if not is_ip_parse(addr.ip_int):
-                    ips = get_interface_ips(addr.ip_int)
-                    if not ips:
-                        raise UnsupportedChain(
-                            f"interface '{addr.ip_int}' has no IP assigned for UDP proxy relay. "
-                            f"Use an IP address or NFQUEUE transport."
-                        )
+        # Only the addresses that need a relay of their own. On an `http` service those are
+        # its QUIC ones, sitting beside TCP addresses that need nothing of the sort — which
+        # is why this asks the address rather than the service.
+        for addr in srv.udp_addresses:
+            if addr.is_interface and not get_interface_ips(addr.ip_int):
+                raise UnsupportedChain(
+                    f"interface '{addr.ip_int}' has no IP assigned for UDP proxy relay. "
+                    f"Use an IP address or NFQUEUE transport."
+                )
 
     def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-        self._reader_task: asyncio.Task | None = None
-        self._ack: asyncio.Future | None = None
-        self._cmd_lock = asyncio.Lock()
+        Transport.__init__(self, *args, **kwargs)
+        _Datapath.__init__(self, "the proxy engine", self)
         self.port: int | None = None
         #: One relay port per protected address, for UDP, keyed by `udp_relay_slot`: where
         #: the relay sends and what it speaks there. TCP needs none of this: a single
         #: listener fronts every address and recovers where each connection was headed
         #: from conntrack, which UDP cannot do — see `udp.rs`.
         self.udp_ports: dict[str, int] = {}
-        #: Set by `stop()`, so the watchdog can tell a shutdown we asked for from one we
-        #: did not — the same distinction the NFQUEUE stages make.
-        self._stopped = False
-        self._watchdog: asyncio.Task | None = None
         #: When the engine last reported its counters, for a drain to know that `live`
         #: was counted after the engine was taken out of the rules.
         self._stats_at = 0.0
@@ -987,10 +914,7 @@ class ProxyTransport(Transport):
         """
         out = []
         for addr in self.srv.udp_addresses:
-            target = service_at(self.srv, addr)
-            if not target:
-                continue
-            target_ip, target_port = target
+            target_ip, target_port = service_at(addr)
             try:
                 out.append((udp_relay_host(target_ip), target_port,
                             UPSTREAM.env(addr.upstream)))
@@ -1087,93 +1011,55 @@ class ProxyTransport(Transport):
         # Resolved once: the list the engine is launched with and the number of `UDP`
         # lines read back afterwards have to be the same answer.
         relays = self._udp_targets()
-        self.process = await asyncio.create_subprocess_exec(
+        await self._spawn(
             PROXY_ENGINE,
-            stdout=asyncio.subprocess.PIPE,
+            {
+                # Port 0: the kernel picks and the engine reports back, so nothing
+                # has to keep a registry of which ports are already taken.
+                "FGEX_PROXY_LISTEN": listen,
+                "FGEX_PROXY_UPSTREAM": "original",
+                "FGEX_PROXY_SPOOF_SOURCE": "1",
+                # One relay per address, each with its upstream already known:
+                # `SO_ORIGINAL_DST` is TCP-only, so there is nothing to recover per
+                # datagram and nothing to recover it from. The same list serves QUIC,
+                # which is UDP as far as the rules are concerned — what changes is
+                # what binds the port, and `_crypto_env` is where that is said.
+                "FGEX_PROXY_UDP": ",".join(
+                    udp_relay_slot(ip, port, onward) for ip, port, onward in relays
+                ),
+                # The addresses this service is *published* on rather than
+                # intercepted at: `dialled=service`, one pair per address that says
+                # where the service really is. Only TCP needs telling — a UDP or
+                # QUIC address has a relay of its own whose upstream is already the
+                # answer, which is the same list above. Empty is the transparent
+                # case, which is every address that did not say otherwise.
+                "FGEX_PROXY_TARGETS": ",".join(self._published()),
+                # One number for both halves: TCP connections and UDP flows spend
+                # the same descriptors, and two limits meaning "how much of that may
+                # go" would be two things to keep in step.
+                "FGEX_PROXY_MAX_CONNECTIONS": str(self.srv.max_connections),
+                **({"FGEX_PROXY_OVER_LIMIT_FORWARD": "1"}
+                   if self.srv.over_limit_forwards else {}),
+                "FGEX_PROXY_FIRST_BYTE_TIMEOUT": str(self.srv.first_byte_timeout),
+                "FGEX_PROXY_FILTER_TIMEOUT_MS": os.getenv("FGEX_PROXY_FILTER_TIMEOUT_MS", "2000"),
+                **self._crypto_env(),
+            },
             stdin=asyncio.subprocess.PIPE,
             # Captured rather than inherited: the engine writes its warnings here, and
             # on the backend's own stderr nobody reads them during a competition.
             stderr=asyncio.subprocess.PIPE,
-            env=dict(
-                os.environ,
-                **{
-                    # Port 0: the kernel picks and the engine reports back, so nothing
-                    # has to keep a registry of which ports are already taken.
-                    "FGEX_PROXY_LISTEN": listen,
-                    "FGEX_PROXY_UPSTREAM": "original",
-                    "FGEX_PROXY_SPOOF_SOURCE": "1",
-                    # The same knob the NFQUEUE binaries get. `run.py --threads` used to
-                    # reach them and not this engine, so one flag meant two things.
-                    "NTHREADS": os.getenv("NTHREADS", "1"),
-                    # One relay per address, each with its upstream already known:
-                    # `SO_ORIGINAL_DST` is TCP-only, so there is nothing to recover per
-                    # datagram and nothing to recover it from. The same list serves QUIC,
-                    # which is UDP as far as the rules are concerned — what changes is
-                    # what binds the port, and `_crypto_env` is where that is said.
-                    "FGEX_PROXY_UDP": ",".join(
-                        udp_relay_slot(ip, port, onward) for ip, port, onward in relays
-                    ),
-                    # The addresses this service is *published* on rather than
-                    # intercepted at: `dialled=service`, one pair per address that says
-                    # where the service really is. Only TCP needs telling — a UDP or
-                    # QUIC address has a relay of its own whose upstream is already the
-                    # answer, which is the same list above. Empty is the transparent
-                    # case, which is every address that did not say otherwise.
-                    "FGEX_PROXY_TARGETS": ",".join(self._published()),
-                    # One number for both halves: TCP connections and UDP flows spend
-                    # the same descriptors, and two limits meaning "how much of that may
-                    # go" would be two things to keep in step.
-                    "FGEX_PROXY_MAX_CONNECTIONS": str(self.srv.max_connections),
-                    **({"FGEX_PROXY_OVER_LIMIT_FORWARD": "1"}
-                       if self.srv.over_limit_forwards else {}),
-                    "FGEX_PROXY_FIRST_BYTE_TIMEOUT": str(self.srv.first_byte_timeout),
-                    "FGEX_PROXY_FILTER_TIMEOUT_MS": os.getenv("FGEX_PROXY_FILTER_TIMEOUT_MS", "2000"),
-                    **self._crypto_env(),
-                },
-            ),
         )
-        nicenessify(-10, self.process.pid)
-        self._stderr_pump = self._pump_stderr(self.process.stderr)
-        try:
-            line = (
-                await asyncio.wait_for(self.process.stdout.readuntil(), timeout=ACK_TIMEOUT)
-            ).decode()
-        except (asyncio.TimeoutError, asyncio.IncompleteReadError) as e:
-            # Read before `stop()` clears it: the pump is cancelled there.
-            reason = await self._died_because("the proxy engine would not start")
-            await self.stop()
-            raise Exception(reason) from e
-        if not line.startswith("PORT "):
-            await self.stop()
-            raise Exception(f"unexpected output from the proxy engine: {line.strip()!r}")
-        self.port = int(line.split()[1])
+        self._in_background(self._pump(self.process.stderr))
+        self.port = int((await self._first_line(self.process.stdout, "PORT"))[0])
         # One `UDP <upstream> <port>` line per relay, before anything else. Read here
         # rather than in the event loop because the rules cannot be installed until
         # every one of them is known.
         for _ in relays:
-            try:
-                line = (
-                    await asyncio.wait_for(self.process.stdout.readuntil(), timeout=ACK_TIMEOUT)
-                ).decode()
-            except (asyncio.TimeoutError, asyncio.IncompleteReadError) as e:
-                reason = await self._died_because(
-                    "the proxy engine would not open a UDP relay")
-                await self.stop()
-                raise Exception(reason) from e
-            if not line.startswith("UDP "):
-                await self.stop()
-                raise Exception(f"unexpected output from the proxy engine: {line.strip()!r}")
-            _, slot, port = line.split()
+            slot, port = await self._first_line(self.process.stdout, "UDP")
             self.udp_ports[slot] = int(port)
-        # Only now: the handshake line was read directly above, and everything after
-        # it belongs to the event reader.
-        self._reader_task = asyncio.create_task(self._read_events())
-        # And someone to notice if it goes. The nft rules outlive the process: without
-        # this an engine that died — killed by the OOM killer under a flood, say — left
-        # every connection redirected at a port nobody listened on, so each client got a
-        # reset while the interface went on reporting the service as active, and nothing
-        # ever brought it back. The NFQUEUE stages always had one.
-        self._watchdog = asyncio.create_task(self._watch())
+        # Only now: the handshake lines were read directly above, and everything after
+        # them belongs to the event reader.
+        self._in_background(self._read_events(self.process.stdout), self._watch())
         # Rules before traffic. The engine must already be enforcing when the nft rule
         # starts sending it connections, or the first ones through a freshly started
         # service would go unfiltered.
@@ -1197,7 +1083,8 @@ class ProxyTransport(Transport):
                             # Which filter it belongs to, so the engine knows where one
                             # thing the operator placed ends and the next begins.
                             "filter": link.id,
-                            "pattern": rx.regex.decode(errors="replace"),
+                            # A byte that is not text goes as the escape for it.
+                            "pattern": rx.regex.decode(errors="backslashreplace"),
                             "direction": {"C": "c2s", "S": "s2c"}.get(rx.mode, "both"),
                             "case_sensitive": rx.case_sensitive,
                         }
@@ -1224,45 +1111,17 @@ class ProxyTransport(Transport):
                 )
         return json.dumps(out)
 
-    async def _watch(self):
-        """Notice the engine dying, which nothing else here does. See `start`."""
-        process = self.process
-        try:
-            returncode = await process.wait()
-        except asyncio.CancelledError:
-            return
-        if self._stopped or process is not self.process:
-            return  # we stopped it ourselves
-        if self.on_died:
-            self.on_died("the proxy engine", returncode)
-
     async def reload(self, chain: list[ChainLink]) -> None:
-        if not self.process or self.process.returncode is not None:
-            # Said, rather than passed over: returning quietly made an edit look applied
-            # to an engine that was not there to apply it. The watchdog restarts a dead
-            # engine from what the database holds.
-            raise Exception("the proxy engine is not running")
         # The engine answers once every Python filter of the chain has loaded, one after
         # the other, so the wait grows with them.
         python = sum(1 for link in chain
                      if link.filter.active and link.kind == KIND.PYFILTER and link.code_path)
-        waited = LOAD_TIMEOUT * (1 + python)
-        async with self._cmd_lock:
-            self._ack = asyncio.get_running_loop().create_future()
-            self.process.stdin.write((self._payload(chain) + "\n").encode())
-            await self.process.stdin.drain()
-            try:
-                ok, detail = await asyncio.wait_for(self._ack, timeout=waited)
-            except asyncio.TimeoutError:
-                self._abandon(self.process, "the proxy engine", "the chain", waited)
-                raise Exception("the proxy engine did not acknowledge the chain")
-            finally:
-                self._ack = None
-            if not ok:
-                # Deliberately not fatal to the datapath: the engine keeps enforcing the
-                # chain it already had, so a rejected edit costs the operator an error
-                # message rather than their protection.
-                raise Exception(f"the proxy engine rejected the chain: {detail}")
+        await self._send(self._payload(chain), "the chain", LOAD_TIMEOUT * (1 + python))
+
+    async def _send(self, line: str, what: str, waited: float = ACK_TIMEOUT) -> None:
+        if not self.process:
+            raise Exception(f"{self.label} is not running")
+        await self._command(self.process.stdin, f"{line}\n".encode(), what, waited)
 
     async def add_udp_target(self, ip: str, port: int, onward: str = "same") -> int:
         """Bind a dedicated UDP relay for a new address without restarting the engine.
@@ -1280,32 +1139,12 @@ class ProxyTransport(Transport):
         # first alone, an address whose answer was edited on a running service was handed
         # the relay it already had, and the new choice reached nothing until a restart.
         slot = udp_relay_slot(host, port, onward)
-        if slot in self.udp_ports:
-            return self.udp_ports[slot]
-        if not self.process or self.process.returncode is not None:
-            raise Exception("the proxy engine is not running")
-
-        async with self._cmd_lock:
-            if slot in self.udp_ports:
-                return self.udp_ports[slot]
-            self._ack = asyncio.get_running_loop().create_future()
-            self.process.stdin.write(f"ADD_UDP {target} {onward}\n".encode())
-            await self.process.stdin.drain()
-            try:
-                ok, detail = await asyncio.wait_for(self._ack, timeout=ACK_TIMEOUT)
-            except asyncio.TimeoutError:
-                self._abandon(self.process, "the proxy engine", "ADD_UDP", ACK_TIMEOUT)
-                raise Exception(f"the proxy engine did not acknowledge ADD_UDP for {target}")
-            finally:
-                self._ack = None
-            if not ok:
-                raise Exception(f"the proxy engine rejected ADD_UDP {target}: {detail}")
-            relay_port = self.udp_ports.get(slot)
-            if relay_port is None:
-                raise Exception(
-                    f"the proxy engine acknowledged ADD_UDP but did not report port for {slot}"
-                )
-            return relay_port
+        if slot not in self.udp_ports:
+            # The engine reports the port before it acknowledges the command.
+            await self._send(f"ADD_UDP {target} {onward}", f"ADD_UDP {target}")
+        if slot not in self.udp_ports:
+            raise Exception(f"{self.label} acknowledged ADD_UDP but did not report port for {slot}")
+        return self.udp_ports[slot]
 
     async def publish(self, public: tuple[str, int], edge: str, onward: str,
                       target: tuple[str, int] | None) -> None:
@@ -1319,80 +1158,38 @@ class ProxyTransport(Transport):
         when it is bound, so `add_udp_target` has already answered both questions.
         """
         where = f" {udp_relay_key(*target)}" if target else ""
-        await self._command(f"PUBLISH {udp_relay_key(*public)} {edge} {onward}{where}")
+        address = udp_relay_key(*public)
+        await self._send(f"PUBLISH {address} {edge} {onward}{where}", f"PUBLISH {address}")
 
     async def withdraw(self, public: tuple[str, int]) -> None:
-        await self._command(f"WITHDRAW {udp_relay_key(*public)}")
+        address = udp_relay_key(*public)
+        await self._send(f"WITHDRAW {address}", f"WITHDRAW {address}")
 
-    async def _command(self, line: str) -> None:
-        """One control line, and the acknowledgement it is owed."""
-        if not self.process or self.process.returncode is not None:
-            raise Exception("the proxy engine is not running")
-        async with self._cmd_lock:
-            self._ack = asyncio.get_running_loop().create_future()
-            self.process.stdin.write(f"{line}\n".encode())
-            await self.process.stdin.drain()
-            try:
-                ok, detail = await asyncio.wait_for(self._ack, timeout=ACK_TIMEOUT)
-            except asyncio.TimeoutError:
-                self._abandon(self.process, "the proxy engine", line.split()[0], ACK_TIMEOUT)
-                raise Exception(f"the proxy engine did not acknowledge {line.split()[0]}")
-            finally:
-                self._ack = None
-            if not ok:
-                raise Exception(f"the proxy engine rejected {line}: {detail}")
-
-    async def _read_events(self):
-        try:
-            while True:
-                line = (await self.process.stdout.readuntil()).decode().strip()
-                if DEBUG:
-                    print(f"[{self.srv.name}] {line}")
-                if line.startswith("ACK "):
-                    rest = line[4:].strip()
-                    if self._ack and not self._ack.done():
-                        self._ack.set_result((rest.upper().startswith("OK"), rest))
-                elif line.startswith("UDP "):
-                    parts = line.split()
-                    if len(parts) == 3:
-                        _, slot, port_str = parts
-                        self.udp_ports[slot] = int(port_str)
-                elif line.startswith("BLOCKED "):
-                    self._emit_block(line.split()[1])
-                elif line.startswith("STATS "):
-                    # `seen` and `refused`, both connections, both cumulative since the
-                    # engine started. Reported on a timer rather than one line per
-                    # connection: this is a denominator, not a live feed.
-                    was = self.counters.get("over_limit", 0)
-                    for token in line[6:].split():
-                        key, _, value = token.partition("=")
-                        if value.isdigit():
-                            self.counters[key] = int(value)
-                    self._stats_at = time.monotonic()
-                    # Only the increase, and only when there is one: the engine counts
-                    # from zero every time it starts, so handing the absolute number up
-                    # would reset the durable trace on every restart of the service.
-                    grew = self.counters.get("over_limit", 0) - was
-                    if grew > 0 and self.on_over_limit:
-                        self.on_over_limit(grew)
-        except (asyncio.CancelledError, asyncio.IncompleteReadError):
-            pass
-        except Exception:
-            traceback.print_exc()
+    def _on_event(self, word: str, rest: str) -> None:
+        if word == "BLOCKED":
+            self._emit_block(rest)
+        elif word == "UDP":
+            slot, port = rest.split()
+            self.udp_ports[slot] = int(port)
+        elif word == "STATS":
+            # `seen` and `refused`, both connections, both cumulative since the
+            # engine started. Reported on a timer rather than one line per
+            # connection: this is a denominator, not a live feed.
+            was = self.counters.get("over_limit", 0)
+            for token in rest.split():
+                key, _, value = token.partition("=")
+                self.counters[key] = int(value)
+            self._stats_at = time.monotonic()
+            # Only the increase, and only when there is one: the engine counts
+            # from zero every time it starts, so handing the absolute number up
+            # would reset the durable trace on every restart of the service.
+            grew = self.counters.get("over_limit", 0) - was
+            if grew > 0 and self.on_over_limit:
+                self.on_over_limit(grew)
 
     async def stop(self) -> None:
-        # Said before anything is torn down, or the watchdog wakes on the kill below and
-        # reports a crash we asked for.
-        self._stopped = True
-        if self._watchdog and self._watchdog is not asyncio.current_task():
-            self._watchdog.cancel()
-        self._watchdog = None
-        for task in (self._reader_task, self._stderr_pump):
-            if task:
-                task.cancel()
-        self._reader_task = self._stderr_pump = None
         self.port = None
-        await self._kill()
+        await self._end()
         # After the engine is gone, never before: a key removed while the process that
         # reads it is still running would be a key removed from under a restart.
         self._clear_crypto_material()
@@ -1412,9 +1209,6 @@ class ProxyTransport(Transport):
         traffic at it.
         """
         self._stopped = True
-        if self._watchdog and self._watchdog is not asyncio.current_task():
-            self._watchdog.cancel()
-        self._watchdog = None
         self.port = None
         self._after_drain = then
         # The engine read these when it started and never again, and a restart writes
@@ -1428,8 +1222,7 @@ class ProxyTransport(Transport):
             try:
                 await self.reload([])
             except Exception:
-                # Not answering is `_abandon`'s to deal with, and it already has.
-                pass
+                pass  # one that does not answer has been killed for it already
         engines = _draining.setdefault(self.srv.id, [])
         engines.append(self)
         while len(engines) > MAX_DRAINING:
@@ -1478,21 +1271,13 @@ class ProxyTransport(Transport):
         self._drain = None
         if said:
             self._say(said)
-        for task in (self._reader_task, self._stderr_pump):
-            if task:
-                task.cancel()
-        self._reader_task = self._stderr_pump = None
-        await self._kill()
+        await self._end()
         then, self._after_drain = self._after_drain, None
         if then:
             try:
-                then()
+                await then()
             except Exception:
                 traceback.print_exc()
-
-    def _say(self, line: str) -> None:
-        if self.on_engine:
-            self.on_engine(line)
 
 
 class ExternalTransport(Transport):

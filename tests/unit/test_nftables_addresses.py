@@ -13,7 +13,7 @@ both called `utils`, and whichever was imported first won.
 import pytest
 
 from utils import is_interface_name, parse_ip_or_int
-from modules.services.models import Address, Service, TRANSPORT, L4, new_id
+from modules.services.models import Address, Service, TRANSPORT, L4
 from modules.services import nftables as nft
 from modules.services.nftables import (IFACE_COMMENT, FiregexTables, InstalledRule,
                                        NoRelayAddress, interface_addresses,
@@ -60,8 +60,8 @@ def test_parse_ip_or_int():
 
 def test_address_model_interface():
     addr_ip = Address(
-        address_id=new_id(),
-        service_id=new_id(),
+        address_id="x",
+        service_id="x",
         ip_int="192.168.1.1/32",
         port=80,
         proto=L4.TCP,
@@ -70,8 +70,8 @@ def test_address_model_interface():
     assert addr_ip.is_ipv6 is False
 
     addr_ip6 = Address(
-        address_id=new_id(),
-        service_id=new_id(),
+        address_id="x",
+        service_id="x",
         ip_int="fd00::1/128",
         port=80,
         proto=L4.TCP,
@@ -80,8 +80,8 @@ def test_address_model_interface():
     assert addr_ip6.is_ipv6 is True
 
     addr_iface = Address(
-        address_id=new_id(),
-        service_id=new_id(),
+        address_id="x",
+        service_id="x",
         ip_int="eth0",
         port=80,
         proto=L4.TCP,
@@ -112,14 +112,14 @@ def test_nftables_match_generation():
     table = detached_table()
 
     # IP match (inbound daddr)
-    m_ip_in = table._match("127.0.0.1/32", 80, "ip", "tcp", "daddr", "dport")
+    m_ip_in = table._towards("127.0.0.1/32", 80, "tcp")
     assert len(m_ip_in) == 2
     assert "payload" in m_ip_in[0]["match"]["left"]
     assert m_ip_in[0]["match"]["left"]["payload"]["field"] == "daddr"
     assert m_ip_in[1]["match"]["right"] == 80
 
     # Interface match (inbound daddr -> iifname)
-    m_iface_in = table._match("eth0", 80, "ip", "tcp", "daddr", "dport")
+    m_iface_in = table._towards("eth0", 80, "tcp")
     assert len(m_iface_in) == 2
     assert "meta" in m_iface_in[0]["match"]["left"]
     assert m_iface_in[0]["match"]["left"]["meta"]["key"] == "iifname"
@@ -128,7 +128,7 @@ def test_nftables_match_generation():
     assert m_iface_in[1]["match"]["right"] == 80
 
     # Interface match (outbound saddr -> oifname)
-    m_iface_out = table._match("eth0", 80, "ip", "tcp", "saddr", "sport")
+    m_iface_out = table._coming_from("eth0", 80, "tcp")
     assert len(m_iface_out) == 2
     assert "meta" in m_iface_out[0]["match"]["left"]
     assert m_iface_out[0]["match"]["left"]["meta"]["key"] == "oifname"
@@ -250,7 +250,7 @@ def test_an_interfaces_output_rule_is_read_back_as_the_interfaces():
 
     srv = Service(service_id="s", name="w", status="active", proto=L4.TCP,
                   transport=TRANSPORT.PROXY)
-    on_iface = Address(address_id=new_id(), service_id="s", ip_int="wg0", port=80,
+    on_iface = Address(address_id="x", service_id="s", ip_int="wg0", port=80,
                        proto=L4.TCP)
     assert rule.matches(srv, on_iface), "the service could not take its own rule back"
 
@@ -274,17 +274,9 @@ def test_proxy_rule_generation_interface_vs_ip(monkeypatch):
     commands = []
     table.cmd = lambda *cmds: commands.extend(cmds)
 
-    srv = Service(
-        service_id="srv-test",
-        name="web",
-        status="active",
-        proto=L4.TCP,
-        transport=TRANSPORT.PROXY,
-    )
-
     # 1. Interface target
     commands.clear()
-    table._add_proxy(srv, "eth0", 80, "ip", "tcp", 38000)
+    table._add_proxy("eth0", 80, "tcp", 38000)
     # Inbound and the return leg match the interface by name; the output hook cannot —
     # `iifname` means nothing for a packet this host generates, and a connection to one
     # of its own addresses is routed through `lo`, so `oifname` would never match the
@@ -333,7 +325,7 @@ def test_proxy_rule_generation_interface_vs_ip(monkeypatch):
 
     # 2. IP target
     commands.clear()
-    table._add_proxy(srv, "127.0.0.1/32", 80, "ip", "tcp", 38000)
+    table._add_proxy("127.0.0.1/32", 80, "tcp", 38000)
     # Both hooks of the redirect, and nothing on the way back.
     assert len(commands) == 2
     chains_ip = [c["add"]["rule"]["chain"] for c in commands]
@@ -355,7 +347,7 @@ def test_queue_rule_generation_interface():
     )
 
     commands.clear()
-    table._add_queue(srv, "wg0", 53, "ip", "udp", [0])
+    table._add_queue(srv, "wg0", 53, "udp", [0])
     assert len(commands) == 2
     chains = [c["insert"]["rule"]["chain"] for c in commands]
     assert "fgex_queue_out_0" in chains
@@ -549,9 +541,9 @@ def test_an_engine_port_is_guarded_until_its_service_stops(monkeypatch):
     table.raw_cmd = lambda *cmds: sent.extend(cmds)
     table.get = lambda: []
     monkeypatch.setattr(FiregexTables, "_guarded", {})
-    first = Address(address_id=new_id(), service_id="dns", ip_int="10.0.0.1/32", port=53,
+    first = Address(address_id="x", service_id="dns", ip_int="10.0.0.1/32", port=53,
                     proto=L4.UDP)
-    second = Address(address_id=new_id(), service_id="dns", ip_int="10.0.0.2/32", port=53,
+    second = Address(address_id="x", service_id="dns", ip_int="10.0.0.2/32", port=53,
                      proto=L4.UDP)
     srv = Service(service_id="dns", name="dns", status="active", proto=L4.UDP,
                   transport=TRANSPORT.PROXY, addresses=[first, second])

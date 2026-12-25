@@ -208,9 +208,9 @@ impl Tap {
 
     /// One chunk of plaintext, in the direction it was forwarded.
     ///
-    /// What is written here is what was *forwarded*, after any rewriting: a capture that
-    /// showed the bytes a filter replaced would disagree with what the two ends actually
-    /// received, which is the one thing it is for.
+    /// What is written here is what was *forwarded*: a capture that showed bytes a filter
+    /// refused would disagree with what the two ends received, which is the one thing it
+    /// is for.
     pub fn wrote(&self, from_client: bool, data: &[u8]) {
         for chunk in data.chunks(SEGMENT) {
             self.emit(from_client, PSH | ACK, chunk);

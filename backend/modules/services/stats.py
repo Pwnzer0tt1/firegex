@@ -47,7 +47,8 @@ _last_flush = 0.0
 
 
 def bucket_of(when: float | None = None) -> int:
-    return int((when if when is not None else time.time()) // BUCKET_SECONDS) * BUCKET_SECONDS
+    """The bucket an instant falls in, named by the second it begins."""
+    return int((time.time() if when is None else when) // BUCKET_SECONDS) * BUCKET_SECONDS
 
 
 def retention_start() -> int:
@@ -176,39 +177,38 @@ def bucket_width(start: int, end: int, target: int, want: int | None = None) -> 
     return BUCKET_SECONDS * max(1, steps, least)
 
 
+def _counted(db, service_id: str, start: int, end: int, *columns: str) -> list[dict]:
+    """What was refused between two instants, both included, summed per `columns`."""
+    flush(db, force=True)
+    by = ", ".join(columns)
+    return db.query(
+        f"SELECT {by}, SUM(blocked) blocked FROM block_history "
+        f"WHERE service_id = ? AND bucket BETWEEN ? AND ? GROUP BY {by};",
+        service_id, *sorted((bucket_of(start), bucket_of(end))),
+    )
+
+
 def window(db, service_id: str, start: int, end: int, target: int = 60,
            want: int | None = None) -> dict:
     """What was refused between two instants, per filter, in even steps.
 
     Every step is present whether or not anything happened in it, because a chart with
     the quiet minutes missing is a chart that lies about the shape of a burst.
+
+    The first bar may begin before the range does, and counts only what is inside it: the
+    bars have to add up to the totals printed beside them.
     """
-    flush(db, force=True)
-    start, end = bucket_of(start), bucket_of(end)
-    if end < start:
-        start, end = end, start
+    start, end = sorted((bucket_of(start), bucket_of(end)))
     width = bucket_width(start, end, target, want)
     # Aligned to the step, so the same range always lands on the same edges and a
     # refresh does not shuffle every bar sideways.
     first = (start // width) * width
-    edges = list(range(first, end + width, width))
-    index = {edge: i for i, edge in enumerate(edges)}
+    edges = list(range(first, end + 1, width))
 
     series: dict[str, list[int]] = {}
-    rows = db.query(
-        "SELECT filter_id, bucket, SUM(blocked) blocked FROM block_history "
-        "WHERE service_id = ? AND bucket >= ? AND bucket <= ? "
-        "GROUP BY filter_id, bucket;",
-        service_id,
-        first,
-        end,
-    )
-    for row in rows:
-        slot = index.get((int(row["bucket"]) // width) * width)
-        if slot is None:
-            continue
+    for row in _counted(db, service_id, start, end, "filter_id", "bucket"):
         counts = series.setdefault(row["filter_id"], [0] * len(edges))
-        counts[slot] += int(row["blocked"])
+        counts[(row["bucket"] - first) // width] += row["blocked"]
     return {"edges": edges, "width": width, "series": series}
 
 
@@ -220,35 +220,11 @@ def totals_by_filter(db, service_id: str, start: int, end: int) -> dict[str, int
     and a Python one by `<filter>/<function>`, so a filter's total is the sum of what
     its rules did — which is also what makes the per-filter figures add up to the total.
     """
-    flush(db, force=True)
-    start, end = bucket_of(start), bucket_of(end)
-    if end < start:
-        start, end = end, start
-    return {
-        row["filter_id"]: int(row["blocked"])
-        for row in db.query(
-            "SELECT filter_id, SUM(blocked) blocked FROM block_history "
-            "WHERE service_id = ? AND bucket >= ? AND bucket <= ? GROUP BY filter_id;",
-            service_id,
-            start,
-            end,
-        )
-    }
+    return {row["filter_id"]: row["blocked"]
+            for row in _counted(db, service_id, start, end, "filter_id")}
 
 
 def totals(db, service_id: str, start: int, end: int) -> dict[str, int]:
     """What each rule refused in the range, keyed by whatever the datapath reported."""
-    flush(db, force=True)
-    start, end = bucket_of(start), bucket_of(end)
-    if end < start:
-        start, end = end, start
-    return {
-        row["rule_id"]: int(row["blocked"])
-        for row in db.query(
-            "SELECT rule_id, SUM(blocked) blocked FROM block_history "
-            "WHERE service_id = ? AND bucket >= ? AND bucket <= ? GROUP BY rule_id;",
-            service_id,
-            start,
-            end,
-        )
-    }
+    return {row["rule_id"]: row["blocked"]
+            for row in _counted(db, service_id, start, end, "rule_id")}

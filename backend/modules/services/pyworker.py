@@ -52,6 +52,9 @@ import sys
 import time
 import traceback
 
+from firegex.pyfilters import ACCEPT
+from firegex.pyfilters.internals import FilterModule, handle_packet, simplest_proto
+
 VERDICT_ACCEPT = 0
 VERDICT_REJECT = 1
 # Sent once, after the user's file has been compiled. It is what lets the engine refuse
@@ -66,7 +69,7 @@ READY = 0xFF
 #: is the part they have to know: it went through unfiltered. The engine cannot report it
 #: because it never learns of it — the exception is caught here and answered with ACCEPT,
 #: so nothing crosses the frame boundary to tell it apart from a filter that simply
-#: agreed. So it is marked on the diagnostics channel instead, and `Transport._pump_stderr`
+#: agreed. So it is marked on the diagnostics channel instead, and `_Datapath._pump`
 #: turns the marker back into the one sentence `_on_exception` writes for either network
 #: layer. A wire token like `BLOCKED` or `[fatal]`, and spelled the same in both places.
 EXCEPTION_MARK = "[exception] [filter]"
@@ -91,52 +94,13 @@ KIND_CLOSE = 2
 KIND_OPEN = 3
 
 
-def _build_filter_code(path: str, enabled: list[str] | None = None) -> str:
-    """Turn the user's file into the module the library expects to execute.
-
-    Identical in shape to what `firegex.pyfilters.proxysim` builds, because it has to be:
-    the library decides which filters exist and when each one is callable from these
-    trailing lines, and a different preamble would mean a different set of filters.
-
-    `enabled` is the subset the operator left switched on; `None` means all of them. It
-    is intersected with what the file actually defines rather than trusted, so a stale
-    selection naming a function that has since been deleted cannot stop the file from
-    loading — the library would refuse the whole module over one missing name.
-
-    No protocol is written in. The file shows which one it speaks by what its filters
-    ask for, so there is nothing here that could disagree with the code — an earlier
-    version passed one in from the outside, and a filter asking for an `HttpRequest`
-    under a file declared `tcp` was refused with an error about its own annotation.
-    """
-    from firegex.pyfilters.internals import get_filter_names
-
-    with open(path) as f:
-        source = f.read()
-
-    names = get_filter_names(source)
-    if enabled is not None:
-        wanted = set(enabled)
-        names = [name for name in names if name in wanted]
-    return (
-        source
-        + "\n\n__firegex_pyfilter_enabled = ["
-        + ", ".join(repr(name) for name in names)
-        + "]\n"
-        "import firegex.pyfilters.internals\n"
-        "firegex.pyfilters.internals.compile(globals())\n"
-    )
-
-
 def _where_in_source(source: str, exc: BaseException, filename: str) -> dict:
     """Point at the line of the operator's own file, when there is one to point at.
 
     Three ways, in order of how directly they know:
 
     * a `SyntaxError` carries its own position, and the code never ran;
-    * a traceback frame belonging to the file — the module body raised while loading.
-      `<string>` counts as theirs: the library execs the source to find its filters
-      before the module is built under its real name, and everything the library itself
-      runs from has a real path, so an anonymous frame is the user's;
+    * a traceback frame belonging to the file — the module body raised while loading;
     * neither, which is the interesting case. The library refuses a filter by *name*
       ("Invalid type annotation X for function Y", "Parameter 'p' of Z has none"), from
       frames that are all its own, so any identifier in the message is looked back up
@@ -153,8 +117,7 @@ def _where_in_source(source: str, exc: BaseException, filename: str) -> dict:
         return {"line": exc.lineno, "column": exc.offset or 0,
                 "text": (exc.text or "").rstrip()}
 
-    mine = {filename, "<string>"}
-    frames = [f for f in traceback.extract_tb(exc.__traceback__) if f.filename in mine]
+    frames = [f for f in traceback.extract_tb(exc.__traceback__) if f.filename == filename]
     if frames:
         return at(frames[-1].lineno or 0)
 
@@ -202,8 +165,6 @@ def check(path: str) -> dict:
     level cannot take the interface down with it. It is the *same* build and the same
     compile the datapath performs, so what is accepted here is what will run.
     """
-    from firegex.pyfilters.internals import get_filters_info
-
     try:
         with open(path) as f:
             source = f.read()
@@ -212,27 +173,23 @@ def check(path: str) -> dict:
                                        "line": 0, "column": 0, "text": "",
                                        "traceback": ""}}
     try:
-        infos = get_filters_info(source) if source.strip() else []
-        # Not just "does it parse": the whole module, exactly as the worker builds it,
-        # so an error the library only raises at compile time is raised here too.
-        Filters(_build_filter_code(path), path)
+        infos = FilterModule(source, path).handlers
     except BaseException as e:  # noqa: BLE001 - anything the user's code can raise
         return {
             "ok": False,
             "error": {
                 "type": type(e).__name__,
-                # A SyntaxError's text carries "(<string>, line N)", which names a file
-                # the operator never wrote and repeats a position reported separately.
+                # A SyntaxError's text carries "(3.py, line N)", which names a file the
+                # operator never wrote and repeats a position reported separately.
                 "message": _explain(e, re.sub(
-                    r"\s*\((?:<[^>]*>|[^()]*\.py), line \d+\)$", "",
-                    str(e) or type(e).__name__)),
+                    r"\s*\([^()]*, line \d+\)$", "", str(e) or type(e).__name__)),
                 **_where_in_source(source, e, path),
                 "traceback": traceback.format_exc(),
             },
         }
     return {
         "ok": True,
-        "proto": infos[0].proto if infos else "tcp",
+        "proto": infos[0].proto if infos else simplest_proto(),
         "filters": [info.name for info in infos],
         # Which models the file actually asks for. The protocol alone does not say: a
         # `tcp` file wanting only a RawPacket runs on datagrams too, while one wanting a
@@ -249,28 +206,20 @@ def check(path: str) -> dict:
 class Filters:
     """The compiled filter module, plus one set of globals per live connection."""
 
-    def __init__(self, code: str, filename: str = "<filter>"):
-        # Compiled once, under the operator's own file name: every connection reuses the
-        # code object instead of re-parsing the source, and a traceback names the file
-        # they wrote rather than `<string>`, with line numbers that match what they see
-        # in the editor. The preamble is appended *after* their source precisely so
-        # those numbers line up.
-        self.code = compile(code, filename, "exec")
+    def __init__(self, path: str, enabled: list[str] | None = None):
+        with open(path) as f:
+            # A file that cannot load raises here, at startup, which the engine turns into a
+            # refused ruleset rather than a service that silently stops filtering.
+            self.module = FilterModule(f.read(), path, enabled)
         self.contexts: dict[int, dict] = {}
         #: What the engine said about each live connection, kept so every chunk of it
         #: carries the same addresses without them being repeated on the wire.
         self.endpoints: dict[int, dict] = {}
-        # Run once here so a file that cannot load is a startup failure, which the
-        # engine turns into a refused ruleset rather than a service that silently stops
-        # filtering.
-        probe: dict = {}
-        exec(self.code, probe, probe)  # noqa: S102 - running the user's filter is the feature
 
     def context(self, connection: int) -> dict:
         ctx = self.contexts.get(connection)
         if ctx is None:
-            ctx = {}
-            exec(self.code, ctx, ctx)  # noqa: S102
+            ctx = self.module.connection()
             # No open frame came for it, or the open frame says this worker is taking
             # over a connection already under way — new code, or one restarted after the
             # last died — and its first chunk can be the middle of a message. The library
@@ -296,8 +245,6 @@ class Filters:
 
     def run(self, connection: int, data: bytes, is_input: bool) -> tuple[int, str]:
         """One chunk through the chain. Returns the verdict, and which function decided."""
-        from firegex.pyfilters import ACCEPT, DROP, REJECT
-
         ctx = self.context(connection)
         # Missing endpoints are empty strings and zeros rather than an error: the engine
         # sends them best-effort, and a filter losing the client's address is a worse
@@ -325,35 +272,16 @@ class Filters:
             "dst_ip": server_ip if is_input else client_ip,
             "dst_port": server_port if is_input else client_port,
         }
-        try:
-            exec(  # noqa: S102
-                "firegex.pyfilters.internals.handle_packet(globals())", ctx, ctx
-            )
-        finally:
-            ctx.pop("__firegex_packet_info", None)
-
-        result = ctx.pop("__firegex_pyfilter_result", None)
-        if not isinstance(result, dict):
-            # The library did not answer. Saying nothing about a chunk is not a reason
-            # to stop carrying it.
-            print("[warn] [pyworker] no verdict from the filter chain", file=sys.stderr)
+        handle_packet(ctx)
+        result = ctx.pop("__firegex_pyfilter_result")
+        if result["action"] == ACCEPT.value:
             return VERDICT_ACCEPT, ""
-
-        action = result.get("action")
         # Which function decided, so the block lands on it rather than on the whole file.
-        matched = result.get("matched_by")
-        matched = matched if isinstance(matched, str) else ""
-        if action == ACCEPT.value:
-            return VERDICT_ACCEPT, ""
-        if action == REJECT.value:
-            return VERDICT_REJECT, matched
-        if action == DROP.value:
-            # A proxy has no way to swallow one chunk and keep the stream coherent —
-            # the application on the other side would be reading a hole. Closing is the
-            # honest equivalent, and it is what the operator meant by dropping.
-            return VERDICT_REJECT, matched
-        print(f"[warn] [pyworker] unknown action {action!r}", file=sys.stderr)
-        return VERDICT_ACCEPT, ""
+        #
+        # `DROP` is a refusal too. A proxy has no way to swallow one chunk and keep the
+        # stream coherent — the application on the other side would be reading a hole.
+        # Closing is the honest equivalent, and it is what the operator meant by dropping.
+        return VERDICT_REJECT, result["matched_by"] or ""
 
 
 def _read_exactly(stream, count: int) -> bytes | None:
@@ -411,12 +339,6 @@ def main() -> int:
     if len(sys.argv) > 2 and sys.argv[2].startswith("="):
         enabled = [name.strip() for name in sys.argv[2][1:].split(",") if name.strip()]
 
-    try:
-        filters = Filters(_build_filter_code(sys.argv[1], enabled), sys.argv[1])
-    except Exception:
-        traceback.print_exc()
-        return 1
-
     stdin = sys.stdin.buffer
     stdout = sys.stdout.buffer
 
@@ -427,7 +349,16 @@ def main() -> int:
     # every packet and the operator would be told nothing except that it stopped
     # working. Their output belongs on the diagnostics channel, which the backend now
     # captures into the service log, so it goes there and stdout stays the protocol.
+    #
+    # Before the file is run even once: what it prints while loading would otherwise come
+    # out ahead of the frame that says it loaded.
     sys.stdout = sys.stderr
+
+    try:
+        filters = Filters(sys.argv[1], enabled)
+    except Exception:
+        traceback.print_exc()
+        return 1
 
     stdout.write(struct.pack(">I", 2) + bytes([READY, 0]))
     stdout.flush()

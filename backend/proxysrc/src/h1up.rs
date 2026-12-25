@@ -3,8 +3,9 @@
 //! Everything else in this engine forwards to the service in the version the client
 //! arrived in: the rendering is a view shown to the filters, never a translation the
 //! service sees. This module is the one exception, and it is the operator's to ask for
-//! (`FGEX_PROXY_UPSTREAM`): an ordinary web service that speaks HTTP/1.1 and nothing else
-//! can be put behind an HTTP/3 edge, with firegex terminating QUIC in front of it.
+//! (an address's `upstream`, [`crate::proxy::Onward`]): an ordinary web service that speaks
+//! HTTP/1.1 and nothing else can be put behind an HTTP/2 or HTTP/3 edge, with firegex
+//! terminating it in front.
 //!
 //! **Half of it is free and half of it needed a crate.** The request direction is already
 //! done by the time it gets here — [`crate::http1`] renders every exchange as the HTTP/1.1
@@ -25,13 +26,12 @@
 //! would think to look for it.
 
 use std::io;
-use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
-use std::time::Duration;
 
 use bytes::Bytes;
+use http_body::Body;
 use http_body_util::BodyExt;
 
 use crate::http1::{Answer, Incoming, Outbound, OutboundBody};
@@ -42,7 +42,9 @@ use crate::http1::{Answer, Incoming, Outbound, OutboundBody};
 /// accepts them. A channel is the join between the two, and its bound is what keeps a
 /// fast client from buying memory in this process while a slow service reads.
 struct Streamed {
-    rx: tokio::sync::mpsc::Receiver<http_body::Frame<Bytes>>,
+    /// `None` for a request that has no body, which hyper has to be told before it writes
+    /// the head: a body it learns is empty only by reading it has already been announced.
+    rx: Option<tokio::sync::mpsc::Receiver<http_body::Frame<Bytes>>>,
 }
 
 impl http_body::Body for Streamed {
@@ -53,7 +55,14 @@ impl http_body::Body for Streamed {
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<http_body::Frame<Bytes>, Self::Error>>> {
-        self.get_mut().rx.poll_recv(cx).map(|frame| frame.map(Ok))
+        match &mut self.get_mut().rx {
+            Some(rx) => rx.poll_recv(cx).map(|frame| frame.map(Ok)),
+            None => Poll::Ready(None),
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.rx.is_none()
     }
 }
 
@@ -63,80 +72,17 @@ const IN_FLIGHT: usize = 8;
 /// How this engine reaches a service that speaks HTTP/1.1.
 ///
 /// Dial parameters and nothing else: there is no connection here, because each exchange
-/// opens its own. Cloned per exchange the way the HTTP/3 sender above it is.
+/// opens its own. Cloned per exchange the way the HTTP/3 sender beside it is.
 #[derive(Clone)]
 pub(crate) struct H1Upstream {
-    pub(crate) upstream: SocketAddr,
-    /// Dialled as this address, so the service sees the real client. The same
-    /// unconditional source preservation every other dial here makes.
-    pub(crate) client: SocketAddr,
+    pub(crate) dial: crate::proxy::Dial,
     /// Present when the service speaks TLS: the client half of the handshake.
     pub(crate) tls: Option<Arc<rustls::ClientConfig>>,
-    /// The name the client asked for, presented to the service in turn. A service that
-    /// picks its certificate or its virtual host by SNI would otherwise be handed the bare
-    /// address — which TLS does not even send — and answer as its default host.
+    /// The name the client asked for, presented to the service in turn.
     pub(crate) server_name: Option<String>,
-    pub(crate) connect_timeout: Duration,
-    pub(crate) self_mark: Option<u32>,
-    /// Dial as the client. Off is the fallback the TCP path also has, and it is here for
-    /// the same reason: a service seeing one source address for everyone is a regression
-    /// nobody would attribute to us.
-    pub(crate) spoof: bool,
-    pub(crate) stats: Arc<crate::proxy::ProxyStats>,
-}
-
-impl H1Upstream {
-    async fn connect(&self) -> io::Result<tokio::net::TcpStream> {
-        if !self.spoof {
-            return tokio::time::timeout(
-                self.connect_timeout,
-                crate::transparent::connect_plain(self.upstream, self.self_mark),
-            )
-            .await
-            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "upstream connect timed out"))?;
-        }
-        // Losing the client's address is bad, losing the connection is worse — the same
-        // trade, and just as loud about it, as the TCP and QUIC dials make.
-        match tokio::time::timeout(
-            self.connect_timeout,
-            crate::transparent::connect_as(self.client.ip(), self.upstream, self.self_mark),
-        )
-        .await
-        {
-            Ok(Ok(stream)) => Ok(stream),
-            // A refusal means the packet reached the service and the service said no —
-            // spoofing worked, and falling back to a plain connect would just ask a
-            // closed port a second time and miscount it as a spoof failure.
-            Ok(Err(e)) if e.kind() == io::ErrorKind::ConnectionRefused => Err(e),
-            failed => {
-                self.stats
-                    .source_spoof_failures
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let why = match failed {
-                    Ok(Err(e)) => e.to_string(),
-                    _ => "timed out (is the return path diverted?)".to_string(),
-                };
-                crate::diag_throttled!("[warn] [h1] dials that could not keep the client's address", 1, 60,
-                    "[warn] [h1] cannot reach {} as {}: {why}. Falling back to our own \
-                     address — the service will not see real client IPs.",
-                    self.upstream,
-                    self.client.ip(),
-                );
-                tokio::time::timeout(
-                    self.connect_timeout,
-                    crate::transparent::connect_plain(self.upstream, self.self_mark),
-                )
-                .await
-                .map_err(|_| {
-                    io::Error::new(io::ErrorKind::TimedOut, "upstream connect timed out")
-                })?
-            }
-        }
-    }
 }
 
 impl Outbound for H1Upstream {
-    type Error = io::Error;
     type Body = H1Body;
     type Answer = H1Answer;
 
@@ -145,10 +91,10 @@ impl Outbound for H1Upstream {
         request: http::Request<()>,
         ends_it: bool,
     ) -> io::Result<(Self::Body, Self::Answer)> {
-        let socket = self.connect().await?;
+        let socket = self.dial.tcp().await?;
         let _ = socket.set_nodelay(true);
         let (tx, rx) = tokio::sync::mpsc::channel(IN_FLIGHT);
-        let body = Streamed { rx };
+        let body = Streamed { rx: (!ends_it).then_some(rx) };
         // The head goes out as HTTP/1.1 whatever it arrived as, and that is more than
         // restating the version. HTTP/2 and HTTP/3 carry the target split across
         // `:scheme`, `:authority` and `:path`, which `http::Uri` holds as one absolute
@@ -175,30 +121,26 @@ impl Outbound for H1Upstream {
             .unwrap_or("/")
             .parse()
             .map_err(|e| io::Error::other(format!("cannot render the request target: {e}")))?;
+        // A body of unknown length is chunked, and said to be: left to work it out, hyper
+        // assumes a `GET` has none and drops it — after the chain was shown it.
+        if !ends_it && !parts.headers.contains_key(http::header::CONTENT_LENGTH) {
+            parts.headers.insert(
+                http::header::TRANSFER_ENCODING,
+                http::HeaderValue::from_static("chunked"),
+            );
+        }
         let request = http::Request::from_parts(parts, body);
 
         let answer = match &self.tls {
             Some(config) => {
-                let name = match self.server_name.as_deref().map(crate::tls::server_name) {
-                    Some(Ok(name)) => name,
-                    _ => crate::tls::server_name(&self.upstream.ip().to_string())?,
-                };
-                let stream = tokio::time::timeout(
-                    self.connect_timeout,
-                    crate::tls::connector(config.clone()).connect(name, socket),
-                )
-                .await
-                .map_err(|_| {
-                    io::Error::new(io::ErrorKind::TimedOut, "upstream TLS handshake timed out")
-                })??;
+                let stream = self
+                    .dial
+                    .tls(Arc::clone(config), self.server_name.as_deref(), socket)
+                    .await?;
                 Self::handshake(stream, request).await?
             }
             None => Self::handshake(socket, request).await?,
         };
-        // A head that is the whole message gets a body that is already over: hyper then
-        // frames the request with no body at all, which is what HTTP/1.1 does for one.
-        // The flag exists for HTTP/2, where it has to ride on the head; here it only
-        // saves a channel nobody will write to.
         Ok((H1Body { tx: (!ends_it).then_some(tx) }, answer))
     }
 }
@@ -214,8 +156,6 @@ impl H1Upstream {
                 .await
                 .map_err(io::Error::other)?;
         // hyper drives the socket from here; without this task nothing is ever written.
-        // Its end is this exchange's end, so it is dropped with the answer rather than
-        // detached — one connection per exchange is what makes that safe to say.
         let driving = tokio::spawn(async move {
             if let Err(e) = connection.await {
                 crate::diag_throttled!("[info] [h1] connections to the service that ended with an error", 20, 10, "[info] [h1] the connection to the service ended: {e}");
@@ -230,7 +170,8 @@ impl H1Upstream {
             pending: Some(pending),
             body: None,
             trailers: None,
-            _driving: driving,
+            over: false,
+            driving,
         })
     }
 }
@@ -256,8 +197,6 @@ impl H1Body {
 }
 
 impl OutboundBody for H1Body {
-    type Error = io::Error;
-
     async fn data(&mut self, chunk: Bytes) -> io::Result<()> {
         self.send(http_body::Frame::data(chunk)).await
     }
@@ -269,6 +208,15 @@ impl OutboundBody for H1Body {
     async fn finish(&mut self) -> io::Result<()> {
         self.tx.take();
         Ok(())
+    }
+
+    async fn abandoned(&mut self) {
+        // hyper lets go of the other end once it has no use for more: the service answered
+        // and closed, or went away.
+        match &self.tx {
+            Some(tx) => tx.closed().await,
+            None => std::future::pending().await,
+        }
     }
 }
 
@@ -285,9 +233,20 @@ pub(crate) struct H1Answer {
     /// the body is done and somebody asks for it — which is the order the rendering
     /// wants it in.
     trailers: Option<http::HeaderMap>,
-    /// Dropped with the answer, which cancels the connection task: one connection per
-    /// exchange means its life is exactly this one's.
-    _driving: tokio::task::JoinHandle<()>,
+    /// Whether the answer has been read to its end.
+    over: bool,
+    driving: tokio::task::JoinHandle<()>,
+}
+
+/// An answer given up on takes its connection with it — the client is gone, or a rule
+/// refused it. One read to its end does not: the service may have answered before the
+/// request was all sent, and what is left of it is still on its way.
+impl Drop for H1Answer {
+    fn drop(&mut self) {
+        if !self.ended() {
+            self.driving.abort();
+        }
+    }
 }
 
 impl Answer for H1Answer {
@@ -308,13 +267,10 @@ impl Answer for H1Answer {
 }
 
 impl Incoming for H1Answer {
-    type Error = io::Error;
-
     fn ended(&self) -> bool {
         // hyper knows: a response framed with no body at all — `204`, `304`, a declared
         // length of zero — is over before anybody reads it.
-        use http_body::Body;
-        self.body.as_ref().is_none_or(|body| body.is_end_stream())
+        self.over || self.body.as_ref().is_some_and(|body| body.is_end_stream())
     }
 
     async fn data(&mut self) -> io::Result<Option<Bytes>> {
@@ -334,6 +290,7 @@ impl Incoming for H1Answer {
                 }
             }
         }
+        self.over = true;
         Ok(None)
     }
 

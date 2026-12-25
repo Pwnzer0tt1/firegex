@@ -1133,3 +1133,272 @@ async fn a_host_that_disagrees_with_the_authority_is_refused() {
         "the service answered a request the filters were shown under another host"
     );
 }
+
+/// One GET on a connection already open, and whether it was answered.
+async fn answered(sender: &mut h2::client::SendRequest<Bytes>, path: &str) -> bool {
+    let outgoing = http::Request::builder()
+        .uri(format!("http://localhost{path}"))
+        .body(())
+        .unwrap();
+    let Ok((response, _)) = sender.send_request(outgoing, true) else {
+        return false;
+    };
+    matches!(tokio::time::timeout(Duration::from_secs(5), response).await, Ok(Ok(_)))
+}
+
+/// A client is not obliged to be quick, and one that takes its time must not be carried
+/// unread for it. The wait for the preface gave up after a quarter of a second and took
+/// the silence for "not HTTP/2", so pausing before the first byte was a way past every
+/// filter of a service that speaks HTTP/2 in the clear.
+///
+/// Nor is the service having spoken an answer, here: an HTTP/2 server may send its SETTINGS
+/// the moment it accepts — this one does, and so does grpc-go — which is not the banner of
+/// some other protocol.
+#[tokio::test]
+async fn a_preface_that_comes_late_is_rendered_all_the_same() {
+    let (upstream, _) = spawn_cleartext_service(Service::Echo).await;
+    let addr = spawn_plain_proxy(upstream, "block:GET /admin").await;
+
+    for (path, expected) in [("/public", true), ("/admin", false)] {
+        let sock = TcpStream::connect(addr).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        let (mut sender, connection) = h2::client::handshake(sock).await.unwrap();
+        tokio::spawn(connection);
+        assert_eq!(answered(&mut sender, path).await, expected, "{path}");
+    }
+}
+
+/// A service that keeps what it was sent, and says something first if asked to.
+async fn spawn_recorder(greeting: &'static [u8]) -> (SocketAddr, Arc<Mutex<Vec<u8>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let kept = Arc::new(Mutex::new(Vec::new()));
+    let record = Arc::clone(&kept);
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let record = Arc::clone(&record);
+            tokio::spawn(async move {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                let _ = sock.write_all(greeting).await;
+                let mut buf = [0u8; 4096];
+                while let Ok(n @ 1..) = sock.read(&mut buf).await {
+                    record.lock().unwrap().extend_from_slice(&buf[..n]);
+                }
+            });
+        }
+    });
+    (addr, kept)
+}
+
+const PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+
+/// Send an HTTP/2 preface where it can no longer be rendered, and wait for the end.
+async fn opens_http2_too_late(mut io: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    io.write_all(PREFACE).await.unwrap();
+    let mut rest = Vec::new();
+    let ended = tokio::time::timeout(Duration::from_secs(5), io.read_to_end(&mut rest)).await;
+    assert!(ended.is_ok(), "HTTP/2 nobody could read was carried instead of refused");
+}
+
+/// Once a connection is being carried as bytes it cannot be rendered any more, so a client
+/// that starts HTTP/2 on it is refused rather than carried unread.
+#[tokio::test]
+async fn http2_after_a_banner_is_refused() {
+    use tokio::io::AsyncReadExt;
+    let (upstream, kept) = spawn_recorder(b"220 ready\r\n").await;
+    let addr = spawn_plain_proxy(upstream, LIVE).await;
+
+    let mut sock = TcpStream::connect(addr).await.unwrap();
+    let mut banner = [0u8; 11];
+    sock.read_exact(&mut banner).await.unwrap();
+    opens_http2_too_late(sock).await;
+    assert_eq!(*kept.lock().unwrap(), b"");
+}
+
+/// The same inside TLS: a client that offers no protocol and speaks HTTP/2 regardless is
+/// taken at its word by plenty of servers, and was a byte stream to the filters.
+#[tokio::test]
+async fn http2_that_tls_never_agreed_on_is_refused() {
+    let (cert, key) = self_signed();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream = listener.local_addr().unwrap();
+    let acceptor = tokio_rustls::TlsAcceptor::from(tls::server_config(&cert, &key).unwrap());
+    let kept = Arc::new(Mutex::new(Vec::new()));
+    let record = Arc::clone(&kept);
+    tokio::spawn(async move {
+        use tokio::io::AsyncReadExt;
+        let (sock, _) = listener.accept().await.unwrap();
+        let mut sock = acceptor.accept(sock).await.unwrap();
+        let mut buf = [0u8; 4096];
+        while let Ok(n @ 1..) = sock.read(&mut buf).await {
+            record.lock().unwrap().extend_from_slice(&buf[..n]);
+        }
+    });
+    let addr = spawn_proxy(upstream, &cert, &key, LIVE).await;
+
+    let connector = tokio_rustls::TlsConnector::from(tls::client_config().unwrap());
+    let sock = TcpStream::connect(addr).await.unwrap();
+    let io = connector.connect(tls::server_name("localhost").unwrap(), sock).await.unwrap();
+    opens_http2_too_late(io).await;
+    assert_eq!(*kept.lock().unwrap(), b"");
+}
+
+/// A client that takes its time over the handshake at an address declared as the encrypted
+/// one is a slow client, not one that spoke something else.
+#[tokio::test]
+async fn a_slow_tls_client_is_not_refused_at_an_encrypted_address() {
+    use fgex_proxy::proxy::{Edge, Onward, Published};
+    let (cert, key) = self_signed();
+    let (upstream, _) = spawn_service(&cert, &key, Service::Echo).await;
+    let chain = ChainHandle::new(FilterChain::new(
+        parse_filters(LIVE).unwrap(),
+        Duration::from_millis(500),
+    ));
+    let mut cfg = ProxyConfig::fixed("127.0.0.1:0".parse().unwrap(), upstream);
+    cfg.tls = TlsSetup {
+        server: Some(tls::server_config(&cert, &key).unwrap()),
+        upstream: Some(tls::client_config().unwrap()),
+        optional: true,
+    };
+    cfg.targets
+        .publish(upstream, Published { target: None, edge: Edge::Tls, upstream: Onward::Same });
+    let proxy = Proxy::bind(cfg, chain).await.unwrap();
+    let addr = proxy.local_addr().unwrap();
+    tokio::spawn(proxy.serve());
+
+    let sock = TcpStream::connect(addr).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    let mut config = (*tls::client_config().unwrap()).clone();
+    config.alpn_protocols = vec![b"h2".to_vec()];
+    let io = tokio_rustls::TlsConnector::from(Arc::new(config))
+        .connect(tls::server_name("localhost").unwrap(), sock)
+        .await
+        .expect("the handshake was refused");
+    let (mut sender, connection) = h2::client::handshake(io).await.unwrap();
+    tokio::spawn(connection);
+    assert!(answered(&mut sender, "/public").await);
+}
+
+/// HTTP/2 lets a client cut its cookies into one header each, and browsers do. Shown as
+/// they came, a pattern spanning two of them matched over HTTP/1.1 and not here, and an
+/// HTTP/1.1 service was sent several `cookie` lines, which it may answer with a 400.
+#[tokio::test]
+async fn cookies_sent_apart_are_one_header_again() {
+    let (cert, key) = self_signed();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let service = spawn_http1_service(Arc::clone(&seen)).await;
+    let ask = |addr| async move {
+        let (mut sender, _driving) = connect(addr).await.unwrap();
+        let outgoing = http::Request::builder()
+            .uri("https://localhost/")
+            .header("cookie", "a=1")
+            .header("cookie", "b=2")
+            .body(())
+            .unwrap();
+        let (response, _) = sender.send_request(outgoing, true).unwrap();
+        matches!(tokio::time::timeout(Duration::from_secs(5), response).await, Ok(Ok(_)))
+    };
+
+    let proxy = spawn_proxy_to_http1(service, &cert, &key, LIVE).await;
+    assert!(ask(proxy).await);
+    let arrived = seen.lock().unwrap()[0].to_lowercase();
+    assert!(arrived.contains("cookie: a=1; b=2\r\n"), "{arrived:?}");
+    assert_eq!(arrived.matches("cookie:").count(), 1, "{arrived:?}");
+
+    let proxy = spawn_proxy_to_http1(service, &cert, &key, "block:a=1; b=2").await;
+    assert!(!ask(proxy).await, "a pattern spanning two cookies saw them apart");
+}
+
+/// A service that answers and hangs up — nginx after its last keep-alive request, anything
+/// being restarted — has still answered. The connection to the client used to be dropped
+/// the moment the service's ended, with whatever was on its way.
+#[tokio::test]
+async fn an_answer_survives_the_service_hanging_up() {
+    const LENGTH: usize = 48 * 1024;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((sock, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut connection = h2::server::handshake(sock).await.unwrap();
+                let Some(Ok((_, mut respond))) = connection.accept().await else { return };
+                let mut body = respond.send_response(http::Response::new(()), false).unwrap();
+                body.send_data(Bytes::from(vec![b'x'; LENGTH]), true).unwrap();
+                connection.graceful_shutdown();
+                while connection.accept().await.is_some() {}
+            });
+        }
+    });
+    let addr = spawn_plain_proxy(upstream, LIVE).await;
+
+    for round in 0..20 {
+        let (mut sender, _driving) = connect_cleartext(addr).await.unwrap();
+        let outgoing = http::Request::builder().uri("http://localhost/").body(()).unwrap();
+        let (response, _) = sender.send_request(outgoing, true).unwrap();
+        let mut body = response.await.expect("the answer was lost").into_body();
+        let mut got = 0;
+        while let Some(chunk) = body.data().await {
+            let chunk = chunk.unwrap_or_else(|e| panic!("round {round}: cut off at {got}: {e}"));
+            got += chunk.len();
+            let _ = body.flow_control().release_capacity(chunk.len());
+        }
+        assert_eq!(got, LENGTH, "round {round}");
+    }
+}
+
+/// A client that gives up on a request must not leave the service holding it. With nothing
+/// watching for that, an exchange waited on a silent service for as long as it stayed
+/// silent, with a connection to it and a set of filter state each.
+#[tokio::test]
+async fn giving_up_on_a_request_lets_go_of_the_service() {
+    use tokio::io::AsyncReadExt;
+    let (cert, key) = self_signed();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let service = listener.local_addr().unwrap();
+    let proxy = spawn_proxy_to_http1(service, &cert, &key, LIVE).await;
+
+    let (mut sender, _driving) = connect(proxy).await.unwrap();
+    let outgoing = http::Request::builder().uri("https://localhost/slow").body(()).unwrap();
+    let (response, body) = sender.send_request(outgoing, true).unwrap();
+    // The first connection is the one dialled before the protocol was known.
+    let mut buf = [0u8; 4096];
+    let mut socket = loop {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        if matches!(socket.read(&mut buf).await, Ok(1..)) {
+            break socket;
+        }
+    };
+    drop((response, body));
+    let ended = tokio::time::timeout(Duration::from_secs(5), socket.read(&mut buf)).await;
+    assert!(matches!(ended, Ok(Ok(0) | Err(_))), "the service was left holding it: {ended:?}");
+}
+
+/// What an HTTP/1.1 service is told about a body: that there is one whenever the client
+/// sent one, whatever the method, and that there is none when there is none. Left to guess,
+/// the client library dropped the body of a GET — which the filters had been shown.
+#[tokio::test]
+async fn an_http1_service_is_told_whether_there_is_a_body() {
+    let (cert, key) = self_signed();
+    let (service, kept) = spawn_recorder(b"").await;
+    let proxy = spawn_proxy_to_http1(service, &cert, &key, LIVE).await;
+    for (method, body, expected) in [
+        ("GET", Some("in-a-get"), true),
+        ("POST", Some("in-a-post"), true),
+        ("POST", None, false),
+    ] {
+        kept.lock().unwrap().clear();
+        let (mut sender, _driving) = connect(proxy).await.unwrap();
+        let outgoing =
+            http::Request::builder().method(method).uri("https://localhost/").body(()).unwrap();
+        let (_response, mut out) = sender.send_request(outgoing, body.is_none()).unwrap();
+        if let Some(body) = body {
+            out.send_data(Bytes::from(body), true).unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let arrived = String::from_utf8_lossy(&kept.lock().unwrap()).to_lowercase();
+        assert!(arrived.starts_with(&method.to_lowercase()), "{arrived:?}");
+        assert_eq!(arrived.contains("transfer-encoding: chunked"), expected, "{arrived:?}");
+        assert!(arrived.contains(body.unwrap_or_default()), "{arrived:?}");
+    }
+}

@@ -8,7 +8,7 @@ import base64
 from fastapi import FastAPI, HTTPException, Depends, APIRouter
 from fastapi.security import OAuth2PasswordBearer, OAuth2PasswordRequestForm
 from jose import jwt
-from utils.sqlite import SQLite
+from utils.sqlite import OWN_KEYS, SQLite
 from utils import boot_auth_mode, SAFE_DB_NAME, SAFE_PY_NAME, API_VERSION, FIREGEX_PORT, FIREGEX_HOST, FIREGEX_SOCKET, JWT_ALGORITHM, get_interfaces, socketio_emit, DEBUG, SysctlManager, NORELOAD, safe_join
 from utils.loader import frontend_deploy, load_routers
 from utils.models import AuthModeForm, ChangePasswordModel, IpInterface, PasswordChangeForm, PasswordForm, ResetRequest, StatusModel, StatusMessageModel
@@ -19,6 +19,10 @@ from socketio.exceptions import ConnectionRefusedError
 import hashlib
 import hmac
 from ipaddress import ip_network, ip_address
+from pathlib import Path
+
+#: Where the services module keeps the code of the Python filters.
+FILTERS_DIR = 'db/service_filters'
 # DB init
 db = SQLite('db/firegex.db')
 sysctl = SysctlManager({
@@ -106,7 +110,7 @@ class IPFilterMiddleware:
                     ip_obj = ip_address(client_ip)
                     allowed = any(ip_obj in net for net in ALLOWED_NETWORKS)
                 except ValueError:
-                    allowed = False
+                    pass
 
             if not allowed:
                 if scope["type"] == "http":
@@ -186,8 +190,8 @@ def create_access_token(data: dict):
     encoded_jwt = jwt.encode(to_encode, JWT_SECRET(), algorithm=JWT_ALGORITHM)
     return encoded_jwt
 
-async def refresh_frontend(additional:list[str]=[]):
-    await socketio_emit([]+additional)
+async def refresh_frontend():
+    await socketio_emit([])
 
 def token_is_valid(token: str | None) -> bool:
     """Was this token issued by this instance to somebody who logged in?
@@ -220,15 +224,10 @@ async def sio_connect(sid, environ, auth):
 
 @utils.socketio.on("disconnect")
 async def sio_disconnect(sid):
-    try:
-        utils.sid_list.remove(sid)
-    except KeyError:
-        pass
+    utils.sid_list.discard(sid)
 
 async def disconnect_all():
-    while True:
-        if len(utils.sid_list) == 0:
-            break
+    while utils.sid_list:
         await utils.socketio.disconnect(utils.sid_list.pop())
 
 @utils.socketio.on("update")
@@ -379,6 +378,26 @@ def seed_auth_mode():
         db.query("DELETE FROM keys_values WHERE key = ?;", AUTH_HOST_KEY)
 
 
+def seed_password():
+    """Take the password `run.py start -P` put in the environment — once.
+
+    Like the authentication mode, and for the same reason: a container Docker starts again
+    by itself has the environment it was created with. Taken at every boot, a password
+    changed since, from the interface or with `run.py config --password`, went back to the
+    first one at the next reboot.
+    """
+    given = os.getenv("PSW_HASH_SET")
+    if given and (FRESH_BOOT or db.get("password") is None):
+        db.put("password", given)
+
+
+def set_sysctls():
+    try:
+        sysctl.set()
+    except Exception as e:
+        logging.error(f"Error setting sysctls: {e}")
+
+
 async def startup_main(seed_auth: bool = True):
     db.init()
     # Only when a process is starting. An import restarts the application state without
@@ -387,12 +406,8 @@ async def startup_main(seed_auth: bool = True):
     # authentication answered everybody as an administrator, whatever it had been set to.
     if seed_auth:
         seed_auth_mode()
-    if os.getenv("PSW_HASH_SET"):
-        db.put("password", os.getenv("PSW_HASH_SET"))
-    try:
-        sysctl.set()
-    except Exception as e:
-        logging.error(f"Error setting sysctls: {e}")
+        seed_password()
+    set_sysctls()
     await startup()
     if not JWT_SECRET():
         db.put("secret", secrets.token_hex(32))
@@ -400,7 +415,10 @@ async def startup_main(seed_auth: bool = True):
 
 async def shutdown_main():
     await shutdown()
-    sysctl.reset()
+    try:
+        sysctl.reset()
+    except Exception as e:
+        logging.error(f"Error putting the sysctls back: {e}")
     db.disconnect()
 
 @api.post('/reset', response_model=StatusMessageModel)
@@ -410,13 +428,17 @@ async def reset_firegex(form: ResetRequest):
         db.delete()
         db.init()
         db.put("secret", secrets.token_hex(32))
-    try:
-        sysctl.set()
-    except Exception as e:
-        logging.error(f"Error setting sysctls: {e}")
+    set_sysctls()
     await reset(form)
     await refresh_frontend()
     return {'status': 'ok'}
+
+def _databases() -> dict[str, SQLite]:
+    """Every database a backup carries, under the name it has there."""
+    from routers.services import db as services_db
+    from routers.firewall import db as firewall_db
+    return {"firegex.db": db, "services.db": services_db, "firewall-rules.db": firewall_db}
+
 
 @api.get('/export')
 async def export_db():
@@ -424,25 +446,14 @@ async def export_db():
     # Block counters are written once a second; without this a backup misses the last ones.
     from routers.services import firewall
     firewall.flush_blocks()
-    dbs = {}
-    if not os.path.exists('db'):
-        return dbs
-    for f in os.listdir('db'):
-        if f.endswith('.db'):
-            temp_db = SQLite(os.path.join('db', f))
-            try:
-                dbs[f] = temp_db.dump()
-            finally:
-                temp_db.disconnect()
-            
+    backup = {name: database.dump() for name, database in _databases().items()}
     # Export the user's own filter code
-    if os.path.exists('db/service_filters'):
-        dbs['service_filters'] = {}
-        for f in os.listdir('db/service_filters'):
-            if f.endswith('.py'):
-                with open(os.path.join('db/service_filters', f), 'rb') as script_file:
-                    dbs['service_filters'][f] = base64.b64encode(script_file.read()).decode('utf-8')
-    return dbs
+    if os.path.isdir(FILTERS_DIR):
+        backup['service_filters'] = {
+            script.name: base64.b64encode(script.read_bytes()).decode()
+            for script in Path(FILTERS_DIR).glob('*.py')
+        }
+    return backup
 
 # The charset a backup entry's name has to satisfy lives in `utils`, beside `safe_join`:
 # the two are one defence in two halves — what a name may contain, and where it may land.
@@ -450,9 +461,10 @@ async def export_db():
 @api.post('/import', response_model=StatusMessageModel)
 async def import_db(data: dict):
     """Import all configuration databases from JSON"""
+    databases = _databases()
     # Validate the ENTIRE payload before touching any file, so a malformed or
     # malicious backup is rejected atomically instead of being half-applied.
-    db_imports = []       # (destination path, dump dict)
+    db_imports = []       # (its name, the database, dump dict)
     filter_imports = []   # (destination path, decoded bytes)
 
     for key, value in data.items():
@@ -461,9 +473,11 @@ async def import_db(data: dict):
         if SAFE_DB_NAME.fullmatch(key):
             if not isinstance(value, dict):
                 raise HTTPException(status_code=400, detail=f"Invalid backup: '{key}' must be an object")
-            # safe_join is defense-in-depth on top of the regex: it rejects any
-            # path that would resolve outside the db/ directory.
-            db_imports.append((safe_join('db', key), value))
+            # A database this version does not have — an older one's — is passed over, as
+            # an unknown table or column is. It used to become a file nothing reads, and
+            # every later export then carried.
+            if key in databases:
+                db_imports.append((key, databases[key], value))
         elif key == 'service_filters':
             if not isinstance(value, dict):
                 raise HTTPException(status_code=400, detail="Invalid backup: 'service_filters' must be an object")
@@ -476,83 +490,50 @@ async def import_db(data: dict):
                     decoded = base64.b64decode(script_content, validate=True)
                 except ValueError:
                     raise HTTPException(status_code=400, detail=f"Invalid backup: filter '{fname}' is not valid base64")
-                filter_imports.append((safe_join('db/service_filters', fname), decoded))
+                # safe_join is defense-in-depth on top of the regex: it rejects any path
+                # that would resolve outside the directory.
+                filter_imports.append((safe_join(FILTERS_DIR, fname), decoded))
         else:
             raise HTTPException(status_code=400, detail=f"Invalid backup: unexpected entry '{key}'")
 
-    if not os.path.exists('db'):
-        os.makedirs('db')
-
     # Backups never contain the password, the secret or the auth mode (export_db strips
     # them), so preserve this instance's own values instead of losing them on import.
-    kept = {key: db.get(key) for key in ("password", "secret", "auth_disabled", AUTH_HOST_KEY)}
+    kept = {key: db.get(key) for key in OWN_KEYS}
 
     # Every database is loaded once for nothing first, and only if all of them would load
     # is any of them loaded for real. They used to go one after another: a refusal from
     # one left the ones before it replaced and the rest of the import never ran — so a
     # backup listing `firegex.db` first wiped its `keys_values` and never put this
     # instance's password and secret back, leaving it asking the next visitor to choose a
-    # password. Load into the existing schema: SQLite.load only writes to tables and
-    # columns that actually exist, so unknown fields in the backup are ignored.
-    from routers.services import db as services_db
-    from routers.firewall import db as firewall_db
-    known_schemas = {
-        "firegex.db": db.schema,
-        "services.db": services_db.schema,
-        "firewall-rules.db": firewall_db.schema,
-        "firewall.db": firewall_db.schema,
-    }
+    # password.
+    for name, database, dumped in db_imports:
+        try:
+            database.load(dumped, dry_run=True)
+        except Exception as e:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Invalid backup: '{name}' cannot be loaded, so nothing was imported: {e}",
+            )
     try:
-        for dry_run in (True, False):
-            for db_path, db_data in db_imports:
-                existed = os.path.exists(db_path)
-                schema = known_schemas.get(os.path.basename(db_path))
-                temp_db = SQLite(str(db_path), schema=schema)
-                try:
-                    temp_db.connect()
-                    if schema is not None and not temp_db.query(
-                        "SELECT name FROM sqlite_master WHERE type='table' AND name='keys_values';"
-                    ):
-                        temp_db.create_schema(schema)
-                    temp_db.load(db_data, dry_run=dry_run)
-                    if not dry_run and schema is not None:
-                        temp_db.put('DB_VERSION', temp_db.DB_VER)
-                except Exception as e:
-                    if dry_run:
-                        temp_db.disconnect()
-                        if not existed and os.path.exists(db_path):
-                            os.remove(db_path)
-                        raise HTTPException(
-                            status_code=400,
-                            detail=f"Invalid backup: '{os.path.basename(db_path)}' cannot be "
-                                   f"loaded, so nothing was imported: {e}",
-                        )
-                    raise
-                finally:
-                    temp_db.disconnect()
-
+        for _, database, dumped in db_imports:
+            database.load(dumped)
+            # The rows went into the tables of this version, whatever the backup says.
+            database.put('DB_VERSION', database.DB_VER)
         if filter_imports:
-            os.makedirs('db/service_filters', exist_ok=True)
+            os.makedirs(FILTERS_DIR, exist_ok=True)
             for filter_path, decoded in filter_imports:
-                with open(filter_path, 'wb') as script_file:
-                    script_file.write(decoded)
+                filter_path.write_bytes(decoded)
     finally:
         # Whatever happened above: these are this instance's, and an import that stopped
         # half way must not be the end of them.
         for key, value in kept.items():
-            if value is not None and db.get(key) != value:
+            if value is not None:
                 db.put(key, value)
 
     # Restart the application state, without re-deciding authentication: nothing about the
     # deployment changed, and deciding again from the environment is what a boot does.
     await shutdown_main()
     await startup_main(seed_auth=False)
-    # And once more after it, in case the restart recreated the database under an older
-    # schema and took the values with it.
-    for key, value in kept.items():
-        if value is not None and db.get(key) != value:
-            db.put(key, value)
-
     return {'status': 'ok'}
 
 app.include_router(api)

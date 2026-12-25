@@ -81,11 +81,15 @@ static const char *method_name(uint8_t method) {
     }
 }
 
-/* New public callback helper that uses method names as C strings */
-static int parser_callback(const char *name, llhttp_t *llhttp) {
-    PyObject *result = PyObject_CallMethod(llhttp->data, name, NULL);
-    if (result)
-        Py_DECREF(result);
+/*
+ * Turn what a Python callback left behind into the answer llhttp wants, consuming
+ * `result`. `answer` is where an `int` the callback returned goes, for the one callback
+ * whose answer means something; NULL for the others.
+ */
+static int settle(PyObject *result, llhttp_t *llhttp, long *answer) {
+    if (result && answer && PyLong_Check(result))
+        *answer = PyLong_AsLong(result);
+    Py_XDECREF(result);
 
     if (PyErr_Occurred())
         return HPE_USER;
@@ -101,6 +105,10 @@ static int parser_callback(const char *name, llhttp_t *llhttp) {
     }
 
     return HPE_OK;
+}
+
+static int parser_callback(const char *name, llhttp_t *llhttp) {
+    return settle(PyObject_CallMethod(llhttp->data, name, NULL), llhttp, NULL);
 }
 
 static int parser_data_callback(const char *name, llhttp_t *llhttp, const char *data, size_t length) {
@@ -109,26 +117,26 @@ static int parser_data_callback(const char *name, llhttp_t *llhttp, const char *
         return HPE_USER;
     PyObject *result = PyObject_CallMethod(llhttp->data, name, "O", payload);
     Py_DECREF(payload);
-    if (result)
-        Py_DECREF(result);
-
-    if (PyErr_Occurred())
-        return HPE_USER;
-
-    if (HPE_PAUSED == llhttp_get_errno(llhttp)) {
-        llhttp_resume(llhttp);
-        return HPE_PAUSED;
-    }
-
-    if (HPE_PAUSED_UPGRADE == llhttp_get_errno(llhttp)) {
-        llhttp_resume_after_upgrade(llhttp);
-        return HPE_PAUSED_UPGRADE;
-    }
-
-    return HPE_OK;
+    return settle(result, llhttp, NULL);
 }
 
-/* Macros now simply pass the name as a string literal */
+/*
+ * The one callback that answers a question: whether a body follows. llhttp cannot work it
+ * out for a response to HEAD or to CONNECT, because only the request says so — read as an
+ * ordinary response, the next one on the connection is swallowed as the body of this one.
+ *
+ * Python returns 1 for "no body follows", 2 for "no body, and what follows is not HTTP",
+ * and anything else (None included) leaves the decision to llhttp.
+ */
+static int parser_on_headers_complete(llhttp_t *llhttp) {
+    long answer = 0;
+    int error = settle(PyObject_CallMethod(llhttp->data, "on_headers_complete", NULL),
+                       llhttp, &answer);
+    if (error != HPE_OK)
+        return error;
+    return answer == 1 || answer == 2 ? (int)answer : 0;
+}
+
 #define PARSER_CALLBACK(type) \
 static int parser_ ## type (llhttp_t *llhttp) { \
     return parser_callback(#type, llhttp); \
@@ -148,7 +156,6 @@ PARSER_DATA_CALLBACK(on_header_field)
 PARSER_CALLBACK(on_header_field_complete)
 PARSER_DATA_CALLBACK(on_header_value)
 PARSER_CALLBACK(on_header_value_complete)
-PARSER_CALLBACK(on_headers_complete)
 PARSER_DATA_CALLBACK(on_body)
 PARSER_CALLBACK(on_message_complete)
 PARSER_CALLBACK(on_chunk_header)
@@ -251,7 +258,13 @@ static PyObject *parser_execute(PyObject *self, PyObject *payload) {
         return NULL;
     }
 
+    /* A parser that has stopped consumes nothing. `llhttp_execute` would say so with the
+     * position it stopped at, which is in a buffer this call was not given. */
+    llhttp_errno_t stopped = llhttp_get_errno(llhttp);
     llhttp_errno_t error = llhttp_execute(llhttp, buffer.buf, buffer.len);
+    Py_ssize_t consumed = error == HPE_OK ? buffer.len
+        : stopped != HPE_OK ? 0
+        : llhttp_get_error_pos(llhttp) - (const char*)buffer.buf;
 
     PyBuffer_Release(&buffer);
 
@@ -260,11 +273,10 @@ static PyObject *parser_execute(PyObject *self, PyObject *payload) {
 
     switch (error) {
     case HPE_OK:
-        return Py_BuildValue("(nn)", error, buffer.len);
     case HPE_PAUSED:
     case HPE_PAUSED_UPGRADE:
     case HPE_PAUSED_H2_UPGRADE:
-        return Py_BuildValue("(nn)", error, llhttp->error_pos - (const char*)buffer.buf);
+        return Py_BuildValue("(in)", (int)error, consumed);
     default:
         set_related_exception(error, llhttp);
         return NULL;
@@ -386,19 +398,22 @@ static PyObject *parser_content_length(PyObject *self, void *closure) {
     if (!(llhttp->flags & F_CONTENT_LENGTH))
         Py_RETURN_NONE;
 
-    return PyLong_FromUnsignedLong(llhttp->content_length);
+    return PyLong_FromUnsignedLongLong(llhttp->content_length);
 }
 
 static bool get_lenient(const llhttp_t *llhttp, llhttp_lenient_flags_t flag) {
     return llhttp->lenient_flags & flag;
 }
 
-static int set_lenient(llhttp_t *llhttp, llhttp_lenient_flags_t flag, bool value) {
-    if (value) {
+static int set_lenient(llhttp_t *llhttp, llhttp_lenient_flags_t flag, PyObject *value) {
+    /* NULL is `del parser.lenient_x`, which leaves nothing to set. */
+    int on = value ? PyObject_IsTrue(value) : 0;
+    if (on < 0)
+        return -1;
+    if (on)
         llhttp->lenient_flags |= flag;
-    } else {
+    else
         llhttp->lenient_flags &= ~flag;
-    }
     return 0;
 }
 
@@ -409,46 +424,13 @@ parser_get_lenient_ ## name(PyObject *self, void *closure) \
 \
 static int \
 parser_set_lenient_ ## name(PyObject *self, PyObject *value, void *closure) \
-    { return set_lenient(&((llhttp_obj_t*)self)->llhttp, LENIENT_ ## name, PyObject_IsTrue(value)); }
+    { return set_lenient(&((llhttp_obj_t*)self)->llhttp, LENIENT_ ## name, value); }
 
 LENIENT_FLAG(HEADERS);
 LENIENT_FLAG(CHUNKED_LENGTH);
 LENIENT_FLAG(KEEP_ALIVE);
 LENIENT_FLAG(TRANSFER_ENCODING);
 LENIENT_FLAG(VERSION);
-
-static PyObject *parser_get_lenient_headers(PyObject *self, void *closure) {
-    llhttp_t *llhttp = &((llhttp_obj_t*)self)->llhttp;
-    return PyBool_FromLong(llhttp->lenient_flags & LENIENT_HEADERS);
-}
-
-static int parser_set_lenient_headers(PyObject *self, PyObject *value, void *closure) {
-    llhttp_t *llhttp = &((llhttp_obj_t*)self)->llhttp;
-    llhttp_set_lenient_headers(llhttp, PyObject_IsTrue(value));
-    return 0;
-}
-
-static PyObject *parser_get_lenient_chunked_length(PyObject *self, void *closure) {
-    llhttp_t *llhttp = &((llhttp_obj_t*)self)->llhttp;
-    return PyBool_FromLong(llhttp->lenient_flags & LENIENT_CHUNKED_LENGTH);
-}
-
-static int parser_set_lenient_chunked_length(PyObject *self, PyObject *value, void *closure) {
-    llhttp_t *llhttp = &((llhttp_obj_t*)self)->llhttp;
-    llhttp_set_lenient_chunked_length(llhttp, PyObject_IsTrue(value));
-    return 0;
-}
-
-static PyObject *parser_get_lenient_keep_alive(PyObject *self, void *closure) {
-    llhttp_t *llhttp = &((llhttp_obj_t*)self)->llhttp;
-    return PyBool_FromLong(llhttp->lenient_flags & LENIENT_KEEP_ALIVE);
-}
-
-static int parser_set_lenient_keep_alive(PyObject *self, PyObject *value, void *closure) {
-    llhttp_t *llhttp = &((llhttp_obj_t*)self)->llhttp;
-    llhttp_set_lenient_keep_alive(llhttp, PyObject_IsTrue(value));
-    return 0;
-}
 
 static PyObject *parser_message_needs_eof(PyObject *self, void *closure) {
     llhttp_t *llhttp = &((llhttp_obj_t*)self)->llhttp;
@@ -484,6 +466,7 @@ static PyObject *parser_is_busted(PyObject *self, void *closure) {
     case HPE_OK:
     case HPE_PAUSED:
     case HPE_PAUSED_UPGRADE:
+    case HPE_PAUSED_H2_UPGRADE:
         Py_RETURN_FALSE;
     default:
         Py_RETURN_TRUE;
@@ -494,7 +477,8 @@ static PyObject *parser_error(PyObject *self,  void *closure) {
     llhttp_t *llhttp = &((llhttp_obj_t*)self)->llhttp;
     if (HPE_OK == llhttp_get_errno(llhttp))
         Py_RETURN_NONE;
-    return PyUnicode_FromString(llhttp_get_error_reason(llhttp));
+    const char *reason = llhttp_get_error_reason(llhttp);
+    return PyUnicode_FromString(reason ? reason : "HTTP parse error");
 }
 
 static PyGetSetDef parser_getset[] = {
@@ -518,8 +502,11 @@ static PyGetSetDef parser_getset[] = {
 };
 
 static void parser_dealloc(PyObject *self) {
-    llhttp_obj_t *llhttp = (llhttp_obj_t*)self;
-    Py_TYPE(self)->tp_free(self);
+    /* An instance of a heap type holds a reference to it, and giving it back is the
+     * deallocator's job — for a Python subclass too, whose own leaves it to this one. */
+    PyTypeObject *type = Py_TYPE(self);
+    type->tp_free(self);
+    Py_DECREF(type);
 }
 
 static PyType_Slot request_slots[] = {

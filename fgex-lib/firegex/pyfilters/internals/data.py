@@ -1,3 +1,4 @@
+from firegex.pyfilters.internals.exceptions import NotReadyToRun, StreamFullDrop, StreamFullReject
 from firegex.pyfilters.internals.models import ExceptionAction, FullStreamAction
 
 class RawPacket:
@@ -224,3 +225,21 @@ class DataStreamCtx:
         self.filter_glob = glob
         self.current_pkt = RawPacket._fetch_packet(self) if init_pkt else None
         self.call_mem = {}  # A memory space valid only for the current packet handler
+
+    def stream_is_full(self, give_up: str | None = None) -> None:
+        """Raise what the operator chose for a stream past its cap (`FGEX_FULL_STREAM_ACTION`).
+
+        Returns for `FLUSH`, which is the caller's to do. `give_up` is the key remembering
+        that `ACCEPT` was the answer, for a stream that cannot be picked up again once part
+        of it has gone by unread: the next packet that happened to fit was read as if it
+        came right after the last one that did.
+        """
+        match self.full_stream_action:
+            case FullStreamAction.REJECT:
+                raise StreamFullReject()
+            case FullStreamAction.DROP:
+                raise StreamFullDrop()
+            case FullStreamAction.ACCEPT:
+                if give_up:
+                    self.data_handler_context[give_up] = True
+                raise NotReadyToRun()

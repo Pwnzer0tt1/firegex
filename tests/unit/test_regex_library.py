@@ -27,6 +27,13 @@ def test_a_broken_pattern_reports_the_engines_own_words():
     assert "parenthesis" in why.lower(), why
 
 
+def test_a_pattern_holding_a_nul_is_refused():
+    """hyperscan reads a pattern up to its first NUL, so it answered for half of this one:
+    a rule that validated, and matched everything its first half does."""
+    why = regex.validate(regex.Rule(id="nul", pattern="FLAG\0{secret}"))
+    assert why is not None and "null byte" in why, why
+
+
 def test_a_bounded_repeat_is_judged_by_the_mode_it_will_run_in():
     """`a{1,1000}b` streams but does not block-scan.
 

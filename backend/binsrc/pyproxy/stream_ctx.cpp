@@ -1,4 +1,3 @@
-
 #ifndef STREAM_CTX_CPP
 #define STREAM_CTX_CPP
 
@@ -6,56 +5,39 @@
 #include <tins/tcp_ip/stream_identifier.h>
 #include <map>
 #include <list>
+#include <memory>
 #include <set>
 #include <cstdlib>
 #include <atomic>
 #include <chrono>
+#include <stdexcept>
 #include <Python.h>
-#include "../classes/netfilter.cpp"
 #include "../classes/nfqueue.cpp"
-#include "settings.cpp"
-#include "../utils.cpp"
 
 using namespace std;
 
 
 namespace Firegex {
 namespace PyProxy {
-	
-class PyCodeConfig;
-class PyProxyQueue;
+
+typedef Tins::TCPIP::StreamIdentifier stream_id;
 
 // The library's `Action` values, which are the wire format between it and this binary.
 // 3 was `MANGLE`, a rewrite of the payload; it is gone from the library, and the number
-// stays unused so that nothing old can ever mean something new. Anything outside the
-// valid set is `INVALID`, which fails open and is reported like an exception.
-enum PyFilterResponse {
-	ACCEPT = 0,
-	DROP = 1,
-	REJECT = 2,
-	EXCEPTION = 4,
-	INVALID = 5
+// stays unused so that nothing old can ever mean something new. Anything else is FAILED,
+// like a filter that raised: the traffic goes through and the backend is told.
+enum class Verdict { ACCEPT = 0, DROP = 1, REJECT = 2, FAILED = -1 };
+
+struct Answer {
+	Verdict verdict = Verdict::FAILED;
+	// The function that decided, unless it accepted.
+	string decided_by;
 };
 
-const PyFilterResponse VALID_PYTHON_RESPONSE[3] = {
-	PyFilterResponse::ACCEPT,
-	PyFilterResponse::DROP,
-	PyFilterResponse::REJECT,
-};
-
-struct py_filter_response {
-	PyFilterResponse action;
-	string* filter_match_by = nullptr;
-
-	py_filter_response(PyFilterResponse action, string* filter_match_by = nullptr):
-		action(action), filter_match_by(filter_match_by){}
-
-	~py_filter_response(){
-		delete filter_match_by;
-	}
-};
-
-typedef Tins::TCPIP::StreamIdentifier stream_id;
+inline int64_t steady_seconds(){
+	return std::chrono::duration_cast<std::chrono::seconds>(
+		std::chrono::steady_clock::now().time_since_epoch()).count();
+}
 
 // How long between two tracebacks out of this process, in seconds.
 //
@@ -77,13 +59,15 @@ constexpr int64_t TRACEBACK_QUIET_SECONDS = 30;
 // print one traceback each, which is not a problem worth a lock.
 static std::atomic<int64_t> last_traceback_at{-TRACEBACK_QUIET_SECONDS * 2};
 
-inline bool traceback_is_due() {
-	const int64_t now = std::chrono::duration_cast<std::chrono::seconds>(
-		std::chrono::steady_clock::now().time_since_epoch()).count();
+inline void report_exception() {
+	const int64_t now = steady_seconds();
 	int64_t previous = last_traceback_at.load(std::memory_order_relaxed);
-	if (now - previous < TRACEBACK_QUIET_SECONDS) return false;
-	return last_traceback_at.compare_exchange_strong(
-		previous, now, std::memory_order_relaxed);
+	if (now - previous >= TRACEBACK_QUIET_SECONDS && last_traceback_at.compare_exchange_strong(
+		previous, now, std::memory_order_relaxed)) {
+		cerr << "[error] [handle_packet] Failed to execute the code" << endl;
+		PyErr_Print();
+	}
+	PyErr_Clear();
 }
 
 // How many dropped filter contexts may wait for a full collection, and how many have on
@@ -91,37 +75,62 @@ inline bool traceback_is_due() {
 constexpr unsigned COLLECT_EVERY = 64;
 static thread_local unsigned dropped_since_collect = 0;
 
-struct pyfilter_ctx {
+// The filter's module as one connection sees it: its own globals, from its own run of the code.
+class pyfilter_ctx {
 
-	PyObject * glob = nullptr;
-	PyObject * py_handle_packet = nullptr;
-	
-	pyfilter_ctx(PyObject * compiled_code, PyObject * handle_packet_code){
-		py_handle_packet = handle_packet_code;
-		Py_INCREF(py_handle_packet);
-		glob = PyDict_New();
-		if (glob == nullptr){
-			Py_DECREF(py_handle_packet);
-			Py_XDECREF(compiled_code);
-			if (PyErr_Occurred())
-				PyErr_Print();
-			throw invalid_argument("Failed to allocate global dict");
-		}
-		PyObject* result = PyEval_EvalCode(compiled_code, glob, glob);
-		Py_XDECREF(compiled_code);
-		if (PyErr_Occurred()){
+	PyObject * glob;
+
+	static void set_item(PyObject* dict, const char* key, PyObject* value){
+		const int rc = value == nullptr ? -1 : PyDict_SetItemString(dict, key, value);
+		Py_XDECREF(value);
+		if (rc != 0){
 			PyErr_Print();
-			Py_DECREF(py_handle_packet);
-			Py_XDECREF(glob);
-			std::cerr << "[fatal] [main] Failed to compile the code" << endl;
-			throw invalid_argument("Failed to execute the code, maybe an invalid filter code has been provided");
+			throw runtime_error(string("Failed to set ") + key);
 		}
-		Py_XDECREF(result);
 	}
+
+	// Remove a global, handing it over: a new reference, or nullptr if it was not there.
+	PyObject* take_item(const char* key){
+		PyObject* value = nullptr;
+		if (PyDict_PopString(glob, key, &value) < 0) PyErr_Clear();
+		return value;
+	}
+
+	static Answer read_answer(PyObject* result){
+		if (result == nullptr || !PyDict_Check(result)) return {};
+		PyObject* action = PyDict_GetItemString(result, "action");
+		if (action == nullptr || !PyLong_Check(action)) return {};
+		const Verdict verdict = static_cast<Verdict>(PyLong_AsLong(action));
+		if (verdict == Verdict::ACCEPT) return {verdict, ""};
+		if (verdict != Verdict::DROP && verdict != Verdict::REJECT) return {};
+		PyObject* decided_by = PyDict_GetItemString(result, "matched_by");
+		if (decided_by == nullptr || !PyUnicode_Check(decided_by)) return {};
+		const char* name = PyUnicode_AsUTF8(decided_by);
+		if (name == nullptr) return {};
+		return {verdict, name};
+	}
+
+	public:
+
+	// `joined_late`: this context starts after its connection did, so what arrives first can
+	// be the middle of a message, which the library must not judge by its second half — see
+	// `_met_mid_message` there.
+	pyfilter_ctx(PyObject* code, bool joined_late): glob(PyDict_New()){
+		PyObject* result = PyEval_EvalCode(code, glob, glob);
+		if (result == nullptr){
+			report_exception();
+			Py_DECREF(glob);
+			throw runtime_error("Failed to execute the filter code");
+		}
+		Py_DECREF(result);
+		if (joined_late) set_item(glob, "__firegex_joined_late", PyBool_FromLong(1));
+	}
+
+	pyfilter_ctx(const pyfilter_ctx&) = delete;
+	pyfilter_ctx& operator=(const pyfilter_ctx&) = delete;
 
 	~pyfilter_ctx(){
 		Py_DECREF(glob);
-		Py_DECREF(py_handle_packet);
 		// The module's functions hold these globals and the globals hold the functions,
 		// so a context is a cycle only the collector frees. Left to the interpreter's
 		// own schedule, one that lived long enough to be promoted waits for a full pass,
@@ -136,184 +145,51 @@ struct pyfilter_ctx {
 		}
 	}
 
-	inline void set_item_to_glob(const char* key, PyObject* value){
-		set_item_to_dict(glob, key, value);
-	}
-
-	inline PyObject* get_item_from_glob(const char* key){
-		return PyDict_GetItemString(glob, key);
-	}
-
-	void del_item_from_glob(const char* key){
-		if (PyDict_DelItemString(glob, key) != 0){
-			if (PyErr_Occurred())
-				PyErr_Print();
-			throw invalid_argument("Failed to delete item from dict");
-		}
-	}
-
-	inline void set_item_to_dict(PyObject* dict, const char* key, PyObject* value){
-		if (value == nullptr){
-			if (PyErr_Occurred())
-				PyErr_Print();
-			throw invalid_argument("Failed to create item for dict");
-		}
-		int rc = PyDict_SetItemString(dict, key, value);
-		Py_DECREF(value);
-		if (rc != 0){
-			if (PyErr_Occurred())
-				PyErr_Print();
-			throw invalid_argument("Failed to set item to dict");
-		}
-	}
-
-	py_filter_response handle_packet(
-		NfQueue::PktRequest<PyProxyQueue>* pkt,
-		const string& data,
-		bool is_client
-	){
+	Answer handle_packet(PyObject* handler, NfQueue::PktRequest& pkt, const string& data){
 		PyObject * packet_info = PyDict_New();
-		if (packet_info == nullptr){
-			if (PyErr_Occurred())
-				PyErr_Print();
-			return py_filter_response(PyFilterResponse::EXCEPTION);
-		}
 		// The application payload, and metadata about everything under it. No header
 		// bytes cross this boundary in either direction: a filter reads where the
-		// traffic came from and edits what it carries, which is the one contract both
-		// network layers can honestly offer.
+		// traffic came from and what it carries, which is the one contract both network
+		// layers can honestly offer.
 		try {
-			string src_ip = pkt->src_ip(), dst_ip = pkt->dst_ip();
-			set_item_to_dict(packet_info, "data", PyBytes_FromStringAndSize(data.c_str(), data.size()));
-			set_item_to_dict(packet_info, "is_input", PyBool_FromLong(is_client));
-			set_item_to_dict(packet_info, "is_ipv6", PyBool_FromLong(pkt->is_ipv6));
-			set_item_to_dict(packet_info, "is_tcp", PyBool_FromLong(pkt->l4_proto == NfQueue::L4Proto::TCP));
-			set_item_to_dict(packet_info, "src_ip", PyUnicode_FromStringAndSize(src_ip.c_str(), src_ip.size()));
-			set_item_to_dict(packet_info, "dst_ip", PyUnicode_FromStringAndSize(dst_ip.c_str(), dst_ip.size()));
-			set_item_to_dict(packet_info, "src_port", PyLong_FromLong(pkt->src_port()));
-			set_item_to_dict(packet_info, "dst_port", PyLong_FromLong(pkt->dst_port()));
+			const string src_ip = pkt.src_ip(), dst_ip = pkt.dst_ip();
+			set_item(packet_info, "data", PyBytes_FromStringAndSize(data.data(), data.size()));
+			// The packet's own direction, from the mark the rules put on it, rather than
+			// which side of the stream the follower calls the client: on a stream followed
+			// from the middle that is whoever it happened to see first, and the service
+			// answering before the client speaks again made the filter read the answer as
+			// the request.
+			set_item(packet_info, "is_input", PyBool_FromLong(pkt.is_input));
+			set_item(packet_info, "is_ipv6", PyBool_FromLong(pkt.is_ipv6));
+			set_item(packet_info, "is_tcp", PyBool_FromLong(pkt.tcp != nullptr));
+			set_item(packet_info, "src_ip", PyUnicode_FromStringAndSize(src_ip.data(), src_ip.size()));
+			set_item(packet_info, "dst_ip", PyUnicode_FromStringAndSize(dst_ip.data(), dst_ip.size()));
+			set_item(packet_info, "src_port", PyLong_FromLong(pkt.src_port()));
+			set_item(packet_info, "dst_port", PyLong_FromLong(pkt.dst_port()));
 		} catch (...) {
-			Py_DECREF(packet_info);
+			Py_XDECREF(packet_info);
 			throw;
 		}
+		set_item(glob, "__firegex_packet_info", packet_info);
 
-		// Set packet info to the global context
-		set_item_to_glob("__firegex_packet_info", packet_info);
 		// No collection here. The interpreter's own collector is on (`before_loop`
 		// makes sure), and a full pass per packet cost about a millisecond with the
 		// library loaded — a ceiling of a thousand packets a second per queue thread,
 		// spent finding nothing.
-		PyObject * result = PyEval_EvalCode(py_handle_packet, glob, glob);
-		del_item_from_glob("__firegex_packet_info");
-
-		if (PyErr_Occurred()){
-			// Shown at most once every TRACEBACK_QUIET_SECONDS; the EXCEPTION below goes
-			// every time, and is what carries the count.
-			if (traceback_is_due()){
-				cerr << "[error] [handle_packet] Failed to execute the code" << endl;
-				PyErr_Print();
-			} else {
-				PyErr_Clear();
-			}
-			#ifdef DEBUG
-			cerr << "[DEBUG] [handle_packet] Exception raised" << endl;
-			#endif
-			return py_filter_response(PyFilterResponse::EXCEPTION);
+		PyObject * ran = PyEval_EvalCode(handler, glob, glob);
+		if (ran == nullptr){
+			report_exception();
 		}
-			
-		Py_DECREF(result);
-
-		result = get_item_from_glob("__firegex_pyfilter_result");
-		if (result == nullptr){
-			#ifdef DEBUG
-			cerr << "[DEBUG] [handle_packet] No result found" << endl;
-			#endif
-			return py_filter_response(PyFilterResponse::INVALID);
-		}
-
-		if (!PyDict_Check(result)){
-			if (PyErr_Occurred()){
-				PyErr_Print();
-			}
-			#ifdef DEBUG
-			cerr << "[DEBUG] [handle_packet] Result is not a dict" << endl;
-			#endif
-			del_item_from_glob("__firegex_pyfilter_result");
-			return py_filter_response(PyFilterResponse::INVALID);
-		}
-		PyObject* action = PyDict_GetItemString(result, "action");
-		if (action == nullptr){
-			#ifdef DEBUG
-			cerr << "[DEBUG] [handle_packet] No result action found" << endl;
-			#endif
-			del_item_from_glob("__firegex_pyfilter_result");
-			return py_filter_response(PyFilterResponse::INVALID);
-		}
-		if (!PyLong_Check(action)){
-			#ifdef DEBUG
-			cerr << "[DEBUG] [handle_packet] Action is not a long" << endl;
-			#endif
-			del_item_from_glob("__firegex_pyfilter_result");
-			return py_filter_response(PyFilterResponse::INVALID);
-		}
-		PyFilterResponse action_enum = (PyFilterResponse)PyLong_AsLong(action);
-
-		//Check action_enum
-		bool valid = false;
-		for (auto valid_action: VALID_PYTHON_RESPONSE){
-			if (action_enum == valid_action){
-				valid = true;
-				break;
-			}
-		}
-		if (!valid){
-			#ifdef DEBUG
-			cerr << "[DEBUG] [handle_packet] Invalid action" << endl;
-			#endif
-			del_item_from_glob("__firegex_pyfilter_result");
-			return py_filter_response(PyFilterResponse::INVALID);
-		}
-
-		if (action_enum == PyFilterResponse::ACCEPT){
-			del_item_from_glob("__firegex_pyfilter_result");
-			return py_filter_response(action_enum);
-		}
-		PyObject *func_name_py = PyDict_GetItemString(result, "matched_by");
-		if (func_name_py == nullptr){
-			del_item_from_glob("__firegex_pyfilter_result");
-			#ifdef DEBUG
-			cerr << "[DEBUG] [handle_packet] No result matched_by found" << endl;
-			#endif
-			return py_filter_response(PyFilterResponse::INVALID);
-		}
-		if (!PyUnicode_Check(func_name_py)){
-			del_item_from_glob("__firegex_pyfilter_result");
-			#ifdef DEBUG
-			cerr << "[DEBUG] [handle_packet] matched_by is not a string" << endl;
-			#endif
-			return py_filter_response(PyFilterResponse::INVALID);
-		}
-		const char* func_name_utf8 = PyUnicode_AsUTF8(func_name_py);
-		if (func_name_utf8 == nullptr){
-			if (PyErr_Occurred())
-				PyErr_Clear();
-			del_item_from_glob("__firegex_pyfilter_result");
-			return py_filter_response(PyFilterResponse::INVALID);
-		}
-		string* func_name = new string(func_name_utf8);
-		if (action_enum == PyFilterResponse::DROP || action_enum == PyFilterResponse::REJECT){
-			del_item_from_glob("__firegex_pyfilter_result");
-			return py_filter_response(action_enum, func_name);
-		}
-		//Should never reach this point, but just in case of new action not managed...
-		delete func_name;
-		del_item_from_glob("__firegex_pyfilter_result");
-		return py_filter_response(PyFilterResponse::INVALID);
+		Py_XDECREF(take_item("__firegex_packet_info"));
+		PyObject* result = take_item("__firegex_pyfilter_result");
+		const Answer answer = ran == nullptr ? Answer{} : read_answer(result);
+		PyErr_Clear();
+		Py_XDECREF(ran);
+		Py_XDECREF(result);
+		return answer;
 	}
 
 };
-
-typedef map<stream_id, pyfilter_ctx*> matching_map;
 
 
 // How long a UDP flow keeps its filter's state with nothing arriving. A datagram has no
@@ -345,39 +221,42 @@ inline size_t max_udp_flows(){
 	return value;
 }
 
-inline int64_t steady_seconds(){
-	return std::chrono::duration_cast<std::chrono::seconds>(
-		std::chrono::steady_clock::now().time_since_epoch()).count();
-}
+// The contexts of one queue thread.
+class stream_ctx {
 
-struct stream_ctx {
-
-	matching_map streams_ctx;
-
-	NfQueue::tcp_ack_map tcp_ack_ctx;
+	map<stream_id, unique_ptr<pyfilter_ctx>> contexts;
 
 	// The UDP flows holding a context, most recently used first, with when each was
 	// last seen — so the one to let go of, whether for being idle or to make room, is
 	// always at the back. TCP contexts are not in here and are never evicted: a TCP
 	// stream is released when libtins sees it close, and dropping its state while it
 	// is still open would have its next packet parsed from a clean slate mid-message.
-	list<pair<stream_id, int64_t>> udp_recent;
-	map<stream_id, list<pair<stream_id, int64_t>>::iterator> udp_where;
+	typedef list<pair<stream_id, int64_t>> recently_used;
+	recently_used udp_recent;
+	map<stream_id, recently_used::iterator> udp_where;
 
 	// The TCP streams whose filter context was thrown away while they were open — new
 	// code arrived — so the context built for their next packet knows it is taking over
 	// halfway, possibly in the middle of a message.
 	set<stream_id> taken_over;
 
-	void clean_stream_by_id(stream_id sid){
+	public:
+
+	// The context of `sid`, or nullptr if it has none yet.
+	pyfilter_ctx* find(const stream_id& sid){
+		const auto found = contexts.find(sid);
+		return found == contexts.end() ? nullptr : found->second.get();
+	}
+
+	pyfilter_ctx* create(const stream_id& sid, PyObject* code, bool joined_late = false){
+		joined_late |= taken_over.erase(sid) > 0;
+		return (contexts[sid] = make_unique<pyfilter_ctx>(code, joined_late)).get();
+	}
+
+	void forget(const stream_id& sid){
 		taken_over.erase(sid);
-		auto stream_search = streams_ctx.find(sid);
-		if (stream_search != streams_ctx.end()){
-			auto stream_match = stream_search->second;
-			delete stream_match;
-			streams_ctx.erase(stream_search->first);
-		}
-		auto flow = udp_where.find(sid);
+		contexts.erase(sid);
+		const auto flow = udp_where.find(sid);
 		if (flow != udp_where.end()){
 			udp_recent.erase(flow->second);
 			udp_where.erase(flow);
@@ -386,10 +265,8 @@ struct stream_ctx {
 
 	// This UDP flow was just used.
 	void udp_touch(const stream_id& sid){
-		auto flow = udp_where.find(sid);
-		if (flow != udp_where.end()){
-			udp_recent.erase(flow->second);
-		}
+		const auto flow = udp_where.find(sid);
+		if (flow != udp_where.end()) udp_recent.erase(flow->second);
 		udp_recent.emplace_front(sid, steady_seconds());
 		udp_where[sid] = udp_recent.begin();
 	}
@@ -398,8 +275,7 @@ struct stream_ctx {
 	void udp_expire(int64_t idle){
 		const int64_t now = steady_seconds();
 		while (!udp_recent.empty() && now - udp_recent.back().second >= idle){
-			stream_id sid = udp_recent.back().first;
-			clean_stream_by_id(sid);
+			forget(stream_id(udp_recent.back().first));
 		}
 	}
 
@@ -408,44 +284,20 @@ struct stream_ctx {
 	// ceiling used to be applied to every context, so a burst of datagrams could take the
 	// state of a TCP connection still in the middle of a request.
 	void udp_make_room(size_t limit){
-		while (limit > 0 && udp_where.size() >= limit && !udp_recent.empty()){
-			stream_id sid = udp_recent.back().first;
-			clean_stream_by_id(sid);
+		while (limit > 0 && !udp_recent.empty() && udp_where.size() >= limit){
+			forget(stream_id(udp_recent.back().first));
 		}
 	}
 
-	// Every filter context, TCP and UDP alike, for when the code they were built from is
-	// no longer the code in force. The sequence bookkeeping stays: it belongs to the
-	// connection, not to the filter, and a stream whose payload was already cut would
-	// have its acknowledgements go wrong without it.
-	void clean_filters(){
-		for (auto ele: streams_ctx){
-			if (udp_where.find(ele.first) == udp_where.end()){
-				taken_over.insert(ele.first);
-			}
-			delete ele.second;
+	// Every context, TCP and UDP alike, for when the code they were built from is no
+	// longer the code in force.
+	void clear(){
+		for (const auto& [sid, _]: contexts){
+			if (!udp_where.contains(sid)) taken_over.insert(sid);
 		}
-		streams_ctx.clear();
+		contexts.clear();
 		udp_recent.clear();
 		udp_where.clear();
-	}
-
-	void clean_tcp_ack_by_id(stream_id sid){
-		auto tcp_ack_search = tcp_ack_ctx.find(sid);
-		if (tcp_ack_search != tcp_ack_ctx.end()){
-			auto tcp_ack = tcp_ack_search->second;
-			delete tcp_ack;
-			tcp_ack_ctx.erase(tcp_ack_search->first);
-		}
-	}
-
-	void clean(){
-		clean_filters();
-		taken_over.clear();
-		for (auto ele: tcp_ack_ctx){
-			delete ele.second;
-		}
-		tcp_ack_ctx.clear();
 	}
 };
 

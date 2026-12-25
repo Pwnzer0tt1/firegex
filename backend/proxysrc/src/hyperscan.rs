@@ -4,8 +4,9 @@
 //! and the proxy transport has to match with the *same* engine — not a similar one.
 //! Two engines would mean a pattern that blocks on one transport and not the other,
 //! and an in-app regex debugger that tests neither. So this is a binding rather than
-//! a second implementation, and the flags below deliberately mirror
-//! `regex_rules.cpp`: `SINGLEMATCH | ALLOWEMPTY`, plus `CASELESS` when asked.
+//! a second implementation, and a pattern is compiled as `regex_rules.cpp` compiles it:
+//! `ALLOWEMPTY`, plus `CASELESS` when asked. `SINGLEMATCH`, which it also sets, changes
+//! nothing here: a blocking scan stops at its first match.
 //!
 //! Stream mode is the other reason. A proxy sees a byte stream in arbitrary chunks,
 //! and a pattern may straddle two of them. Rescanning an overlap window bounds the
@@ -41,8 +42,6 @@ const HS_SUCCESS: c_int = 0;
 const HS_SCAN_TERMINATED: c_int = -3;
 
 const HS_FLAG_CASELESS: c_uint = 1;
-#[allow(dead_code)]
-const HS_FLAG_SINGLEMATCH: c_uint = 8;
 const HS_FLAG_ALLOWEMPTY: c_uint = 16;
 const HS_FLAG_SOM_LEFTMOST: c_uint = 256;
 
@@ -127,7 +126,6 @@ pub struct Pattern {
 pub struct Database {
     db: *mut hs_database_t,
     mode: Mode,
-    count: usize,
 }
 
 // hyperscan states that a compiled database is read-only at scan time and may be
@@ -180,8 +178,7 @@ impl Database {
 
         let base = match mode {
             Mode::Stream => HS_FLAG_ALLOWEMPTY,
-            // The debugger wants every match and where it started, so neither
-            // SINGLEMATCH (one report per pattern) nor the default no-start-offset.
+            // The debugger wants every match and where it started.
             Mode::Block => HS_FLAG_SOM_LEFTMOST | HS_FLAG_ALLOWEMPTY,
         };
         let flags: Vec<c_uint> = patterns
@@ -215,7 +212,7 @@ impl Database {
         if rc != HS_SUCCESS {
             return Err(take_compile_error(err));
         }
-        Ok(Database { db, mode, count: patterns.len() })
+        Ok(Database { db, mode })
     }
 
     /// Compile one pattern on its own, purely to find out whether it is valid.
@@ -229,18 +226,6 @@ impl Database {
             mode,
         )
         .map(|_| ())
-    }
-
-    pub fn len(&self) -> usize {
-        self.count
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.count == 0
-    }
-
-    pub fn mode(&self) -> Mode {
-        self.mode
     }
 }
 
@@ -382,9 +367,6 @@ impl StreamScanner {
         Ok(())
     }
 
-    pub fn pattern_count(&self) -> usize {
-        self.db.count
-    }
 }
 
 /// One match found by a block-mode scan.

@@ -23,9 +23,8 @@ const IPV6_TRANSPARENT: libc::c_int = 75;
 /// Stamped on every connection the engine opens itself.
 ///
 /// Without it an intercept rule cannot tell the engine's own dial apart from the
-/// traffic it is supposed to intercept, and on a path where both ends are local —
-/// nginx's clear leg in the TLS module is exactly that — the engine redirects itself
-/// in a loop. Deliberately not the mark policy routing keys off: that one means
+/// traffic it is supposed to intercept, and where the service is on this host the engine
+/// redirects itself in a loop. Deliberately not the mark policy routing keys off: that one means
 /// "deliver this here", and stamping it on an outbound connection would strand it.
 pub const SELF_MARK: u32 = 0x133A;
 
@@ -87,10 +86,6 @@ pub fn unmap(addr: SocketAddr) -> SocketAddr {
 /// understand the difference and could not reach a service on this host at all. The
 /// proxy should look like it is not there, and that is not a setting.
 pub fn original_destination(stream: &TcpStream) -> io::Result<SocketAddr> {
-    original_dst_from_conntrack(stream)
-}
-
-fn original_dst_from_conntrack(stream: &TcpStream) -> io::Result<SocketAddr> {
     let fd = stream.as_raw_fd();
     // Unmapped first: on a dual-stack listener an IPv4 connection reports a v6 local
     // address, and asking IPv6 conntrack about an IPv4 flow simply fails.

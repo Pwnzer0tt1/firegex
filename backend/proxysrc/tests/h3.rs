@@ -647,7 +647,7 @@ async fn a_service_that_speaks_first_is_not_waited_out() {
 // --- a service that speaks HTTP/1.1, behind an HTTP/3 edge ----------------------------
 //
 // The one place in this engine where what leaves is not the version that arrived. It is
-// the operator's choice (`FGEX_PROXY_UPSTREAM`) and it exists because most of the web is
+// the operator's choice (an address's `upstream`) and it exists because most of the web is
 // an HTTP/1.1 service that will never speak QUIC: firegex terminates HTTP/3 in front of
 // it and sends on the rendering the filters were already being shown.
 
@@ -882,4 +882,128 @@ async fn a_head_past_the_limit_is_refused_over_http3() {
         matches!(ask_with(addr, &[("x-large", large)]).await, Ok((200, _, _))),
         "a 256 KiB head was refused"
     );
+}
+
+/// An HTTP/3 connection to the relay, kept for as long as what comes with it is.
+async fn connect(
+    addr: SocketAddr,
+) -> (
+    h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>,
+    quinn::Connection,
+    tokio::task::JoinHandle<()>,
+) {
+    let mut config = tls::quic_client_config().unwrap();
+    config.alpn_protocols = vec![b"h3".to_vec()];
+    let mut client =
+        quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(config).unwrap()));
+    // Little room, so an answer of any size has to wait on this side of the relay.
+    let mut transport = quinn::TransportConfig::default();
+    transport.stream_receive_window(32_768u32.into());
+    client.transport_config(Arc::new(transport));
+    let mut endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+    endpoint.set_default_client_config(client);
+    let connection = endpoint.connect(addr, "localhost").unwrap().await.unwrap();
+    let (mut driver, sender) =
+        h3::client::new(h3_quinn::Connection::new(connection.clone())).await.unwrap();
+    let driving = tokio::spawn(async move {
+        let _ = driver.wait_idle().await;
+    });
+    (sender, connection, driving)
+}
+
+/// A tunnel is opaque bytes with no exchange in it for a filter to be shown, so it is
+/// refused, as it is over HTTP/2. It used to be rendered as a request like any other, and
+/// whatever went through it afterwards as that request's body.
+#[tokio::test]
+async fn a_tunnel_is_refused() {
+    let (cert, key) = self_signed();
+    let upstream = spawn_h3_echo(&cert, &key).await;
+    let addr = spawn_relay(upstream, "").await;
+
+    let (mut sender, _connection, _driving) = connect(addr).await;
+    let outgoing = http::Request::builder()
+        .method("CONNECT")
+        .uri("localhost:22")
+        .body(())
+        .unwrap();
+    let answered = async {
+        let mut stream = sender.send_request(outgoing).await.map_err(|e| e.to_string())?;
+        stream.finish().await.map_err(|e| e.to_string())?;
+        stream.recv_response().await.map_err(|e| e.to_string())
+    };
+    let answered = tokio::time::timeout(Duration::from_secs(5), answered)
+        .await
+        .expect("the tunnel was neither refused nor answered");
+    assert!(answered.is_err(), "a tunnel was carried: {answered:?}");
+}
+
+/// A client that leaves takes what it was waiting for with it: the service must not be left
+/// holding a request nobody wants the answer to for as long as it has nothing to say.
+#[tokio::test]
+async fn a_client_that_leaves_lets_go_of_the_service() {
+    use tokio::io::AsyncReadExt;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let service = listener.local_addr().unwrap();
+    let addr = spawn_relay_to(service, "", Onward::Plain).await;
+
+    let (mut sender, connection, _driving) = connect(addr).await;
+    let outgoing = http::Request::builder().uri("https://localhost/slow").body(()).unwrap();
+    let mut stream = sender.send_request(outgoing).await.unwrap();
+    stream.finish().await.unwrap();
+    let (mut socket, _) = listener.accept().await.unwrap();
+    let mut buf = [0u8; 4096];
+    assert!(socket.read(&mut buf).await.unwrap() > 0);
+
+    connection.close(0u32.into(), b"changed my mind");
+    let ended = tokio::time::timeout(Duration::from_secs(5), socket.read(&mut buf)).await;
+    assert!(matches!(ended, Ok(Ok(0) | Err(_))), "the service was left holding it: {ended:?}");
+}
+
+/// A service that answers and closes its connection has still answered. Closing the
+/// client's on the strength of it threw away whatever the client had not acknowledged.
+#[tokio::test]
+async fn an_answer_survives_the_service_closing_its_connection() {
+    const LENGTH: usize = 512 * 1024;
+    let (cert, key) = self_signed();
+    let mut config = (*tls::server_config(&cert, &key).unwrap()).clone();
+    config.alpn_protocols = vec![b"h3".to_vec()];
+    let endpoint = quinn::Endpoint::server(
+        quinn::ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(config).unwrap())),
+        "127.0.0.1:0".parse().unwrap(),
+    )
+    .unwrap();
+    let upstream = endpoint.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Some(incoming) = endpoint.accept().await {
+            tokio::spawn(async move {
+                let connection = incoming.await.unwrap();
+                let mut h3 = h3::server::builder()
+                    .build::<_, Bytes>(h3_quinn::Connection::new(connection))
+                    .await
+                    .unwrap();
+                let (_, mut stream) =
+                    h3.accept().await.unwrap().unwrap().resolve_request().await.unwrap();
+                stream.send_response(http::Response::new(())).await.unwrap();
+                stream.send_data(Bytes::from(vec![b'x'; LENGTH])).await.unwrap();
+                stream.finish().await.unwrap();
+                // Long enough for all of it to have reached the relay, which is what a
+                // service that closes properly makes sure of.
+                tokio::time::sleep(Duration::from_millis(300)).await;
+            });
+        }
+    });
+    let addr = spawn_relay(upstream, "").await;
+
+    let (mut sender, _connection, _driving) = connect(addr).await;
+    let outgoing = http::Request::builder().uri("https://localhost/").body(()).unwrap();
+    let mut stream = sender.send_request(outgoing).await.unwrap();
+    stream.finish().await.unwrap();
+    stream.recv_response().await.unwrap();
+    // A client on a slower road than the service.
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    let mut got = 0;
+    while let Some(chunk) = stream.recv_data().await.expect("the answer was cut off") {
+        got += chunk.remaining();
+    }
+    assert_eq!(got, LENGTH);
 }

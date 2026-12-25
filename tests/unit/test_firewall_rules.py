@@ -114,6 +114,56 @@ def test_a_refused_firewall_leaves_nothing_half_applied(monkeypatch):
     assert len(sent) == 1, "something was sent to the kernel besides the refused batch"
 
 
+def test_coming_up_installs_the_firewall_and_nothing_before_it(monkeypatch):
+    """An empty firewall that accepts everything was installed first and replaced a moment
+    later: a hole at every start, on an instance keeping its rules across one too."""
+    import asyncio
+
+    from modules.firewall import firewall
+
+    sent = []
+
+    class Kernel:
+        def __getattr__(self, name):
+            return lambda *args, **kwargs: sent.append(name) or True
+
+    class Db:
+        def get(self, key, default=None):
+            return {"ENABLED": "1", "POLICY": "drop"}.get(key, default)
+
+        def query(self, *args):
+            return []
+
+    async def run():
+        manager = firewall.FirewallManager(Db())
+        await manager.init()
+        manager.stop_watching()
+
+    monkeypatch.setattr(firewall, "nft", Kernel())
+    asyncio.run(run())
+    assert sent == ["set"], sent
+
+
+def test_every_setting_is_stored_and_read_back(monkeypatch):
+    from modules.firewall.firewall import FirewallManager
+
+    held = {}
+
+    class Db:
+        def get(self, key, default=None):
+            return held.get(key, default)
+
+        def put(self, key, value):
+            held[key] = value
+
+    manager = FirewallManager(Db())
+    assert manager.settings == settings(allow_dnat=True), "the defaults changed"
+    turned = settings(**{name: not value for name, value in manager.settings})
+    manager.settings = turned
+    assert manager.settings == turned
+    assert manager.keep_rules is True
+
+
 # --- what the router lets through, and what it does when nft says no -----------
 
 
@@ -157,12 +207,12 @@ def test_a_change_nft_refuses_puts_the_database_back(monkeypatch):
         if len(attempts) == 1:
             raise Exception("Error: Could not process rule")
 
-    async def refresh():
+    async def emit(tags):
         pass
 
     undone = []
     monkeypatch.setattr(router.firewall, "reload", reload)
-    monkeypatch.setattr(router, "refresh_frontend", refresh)
+    monkeypatch.setattr(router, "socketio_emit", emit)
     with pytest.raises(HTTPException) as refused:
         asyncio.run(router.apply_changes(lambda: undone.append(True)))
     assert refused.value.status_code == 400
@@ -182,7 +232,7 @@ def test_loopback_is_allowed_out_by_the_interface_it_leaves_on():
     """A packet this host sends has no input interface: `iif lo` in the output chain
     matched nothing, so with an output drop policy the host could not reach itself."""
     nft = FiregexTables()
-    commands = nft.init_comands(Action.DROP, settings(allow_loopback=True))
+    commands = nft.init_commands(Action.DROP, settings(allow_loopback=True))
     out = _matches(commands, nft.rules_chain_out)
     keys = [e[0]["match"]["left"]["meta"]["key"] for e in out
             if e[0].get("match", {}).get("right") == "lo"]
@@ -195,7 +245,7 @@ def test_loopback_is_allowed_out_by_the_interface_it_leaves_on():
 def test_dhcpv6_answers_are_let_in_on_their_own_ports():
     """DHCPv6 is server 547 to client 546; 67/68 are IPv4's and never arrive over ip6."""
     nft = FiregexTables()
-    commands = nft.init_comands(Action.DROP, settings(allow_dhcp=True))
+    commands = nft.init_commands(Action.DROP, settings(allow_dhcp=True))
     ports = set()
     for c in commands:
         r = c.get("add", {}).get("rule")

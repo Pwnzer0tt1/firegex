@@ -301,7 +301,9 @@ export const demoSocket = {
     },
     disconnect() { this.connected = false },
     on(event: string, cb: Listener) { (listeners[event] ??= []).push(cb) },
-    off(event: string) { delete listeners[event] },
+    off(event: string, cb: Listener) {
+        listeners[event] = (listeners[event] ?? []).filter(other => other !== cb)
+    },
     emit() { /* the real client sends nothing the demo needs to act on */ },
 }
 
@@ -467,8 +469,9 @@ const routes: [string, RegExp, Handler][] = [
         const proto = edge === "quic" || edge === "udp" ? "udp" : "tcp"
         if (state.addresses.some(a => a.ip_int === b.ip_int && a.port === b.port && a.proto === proto))
             throw "one of these addresses is already protected by a service"
+        const address_id = uuid()
         state.addresses.push({
-            address_id: uuid(), service_id: srv.service_id, ip_int: b.ip_int, port: b.port,
+            address_id, service_id: srv.service_id, ip_int: b.ip_int, port: b.port,
             proto, edge,
             target_port: b.target_port ?? null,
             upstream: b.upstream ?? "same",
@@ -476,7 +479,7 @@ const routes: [string, RegExp, Handler][] = [
         })
         addLog(srv.service_id, "info",
             `also protecting ${b.ip_int}:${b.port} (no connection was dropped)`)
-        emit(["services"]); return ok
+        emit(["services"]); return { ...ok, address_id }
     }],
     ["PUT", /^services\/([^/]+)\/addresses\/([^/]+)$/, (m, b) => {
         const srv = service(m[1])

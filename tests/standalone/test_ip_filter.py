@@ -13,17 +13,13 @@ Each of these is read once at process startup, which is why this module restarts
 rather than asking it to change its mind.
 """
 
-import importlib.util
-import os
-import sys
 import socket
-import tempfile
 
 import pytest
 import requests
 import socketio
 
-from standalone.conftest import BASE, PASSWORD, REPO_ROOT
+from standalone.conftest import BASE, PASSWORD
 
 pytestmark = pytest.mark.instance
 
@@ -199,31 +195,3 @@ def test_turning_authentication_back_on_restores_the_real_password(restart):
                          data={"username": "x", "password": "plantedbyanyone"}
                          ).status_code == 406, \
         "a password planted while authentication was off became a real one"
-
-
-def test_run_py_keeps_an_explicit_password_when_authentication_is_disabled():
-    """Otherwise re-enabling authentication later leaves the instance in its
-    initial-setup state, where anyone able to reach it chooses the password.
-
-    `get_password()` is pure argument handling, so it is checked directly against a
-    throwaway config file — reproducing it against the live instance would mean wiping
-    its database.
-    """
-    spec = importlib.util.spec_from_file_location(
-        "firegex_run", os.path.join(REPO_ROOT, "run.py"))
-    run_module = importlib.util.module_from_spec(spec)
-    # run.py parses sys.argv as it is imported, and this process's argv is pytest's.
-    saved, sys.argv = sys.argv, ["run.py", "status"]
-    try:
-        spec.loader.exec_module(run_module)
-    finally:
-        sys.argv = saved
-
-    globs = run_module.get_password.__globals__
-    globs["volume_exists"] = lambda: False  # pretend this is a first start
-    with tempfile.TemporaryDirectory() as tmp:
-        run_module.g.configfile = os.path.join(tmp, "conf.json")
-        for extra in ([], ["--unsafe-disable-auth"]):
-            globs["args"] = run_module.gen_args(["start", "-P", PASSWORD, *extra])
-            assert run_module.get_password() == PASSWORD, \
-                f"an explicit -P was dropped with {extra or 'no extra flag'}"

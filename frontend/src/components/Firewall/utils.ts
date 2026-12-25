@@ -65,12 +65,7 @@ export type FirewallSettings = {
 }
 
 
-export type ServerResponseListed = {
-    status:(ServerResponse & {rule_id:number})[]|string,
-}
-
-export const rulesQueryKey = ["firewall","rules"]
-export const firewallRulesQuery = () => useQuery({queryKey:rulesQueryKey, queryFn:firewall.rules, refetchInterval: false})
+export const firewallRulesQuery = () => useQuery({ queryKey: ["firewall", "rules"], queryFn: firewall.rules })
 
 export const firewall = {
     rules: async() => {
@@ -89,6 +84,6 @@ export const firewall = {
         return await postapi("firewall/disable") as ServerResponse;
     },
     ruleset: async (data:RuleAddForm) => {
-        return await postapi("firewall/rules", data) as ServerResponseListed;
+        return await postapi("firewall/rules", data) as ServerResponse;
     }
 }

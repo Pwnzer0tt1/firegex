@@ -317,3 +317,30 @@ async fn one_flows_datagrams_keep_their_order() {
     }
     assert_eq!(got, vec![b"slow first".to_vec(), b"then second".to_vec()]);
 }
+
+/// A flow is in use for as long as *either* end is talking. Only the client used to count,
+/// so one that asked once and was being sent the answer for minutes — a stream, a
+/// subscription, a game's state — was cut off a minute in.
+#[tokio::test(start_paused = true)]
+async fn a_flow_the_service_is_talking_on_is_not_idle() {
+    let service = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let upstream = service.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut buf = [0u8; 64];
+        let (_, client) = service.recv_from(&mut buf).await.unwrap();
+        for tick in 0..10u8 {
+            service.send_to(&[tick], client).await.unwrap();
+            tokio::time::sleep(Duration::from_secs(20)).await;
+        }
+    });
+    let relay = spawn_relay(upstream, "", 0, false, Arc::new(ProxyStats::default())).await;
+
+    let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    client.send_to(b"subscribe", relay).await.unwrap();
+    let mut buf = [0u8; 64];
+    for tick in 0..10u8 {
+        let received = tokio::time::timeout(Duration::from_secs(45), client.recv(&mut buf)).await;
+        assert!(matches!(received, Ok(Ok(1))), "tick {tick} never arrived: {received:?}");
+        assert_eq!(buf[0], tick);
+    }
+}

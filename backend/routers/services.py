@@ -33,10 +33,10 @@ from modules.services.firewall import (
     write_code,
 )
 from modules.services import stats
-from modules.services.logs import log_for
-from modules.services.models import (KIND, L4, MODE, PROTO, STATUS, Service,
-                                     TRANSPORT, UPSTREAM)
-from modules.services.nftables import FiregexTables, hijack_endpoint, one_address
+from modules.services.logs import LEVEL, log_for
+from modules.services.models import (KIND, L4, MODE, PROTO, STATUS, TRANSPORT,
+                                     UPSTREAM, Address, Service, needs_certificate)
+from modules.services.nftables import hijack_endpoint, one_address
 from modules.services import transports
 from modules.services.transports import PROXY_ENGINE, PYWORKER, UnsupportedChain
 from utils import (
@@ -346,6 +346,11 @@ class ServiceAddResponse(BaseModel):
     service_id: str | None = None
 
 
+class AddressAddResponse(BaseModel):
+    status: str
+    address_id: str
+
+
 class FilterModel(BaseModel):
     filter_id: str
     service_id: str
@@ -530,8 +535,8 @@ class DebugResponse(BaseModel):
 # --- lifecycle hooks the loader calls ----------------------------------------
 
 
-async def refresh_frontend(extra: list[str] | None = None):
-    await socketio_emit(["services"] + (extra or []))
+async def refresh_frontend():
+    await socketio_emit(["services"])
 
 
 async def startup():
@@ -584,13 +589,7 @@ async def shutdown():
 
 
 async def reset(params: ResetRequest):
-    if not params.delete:
-        # Into the copy that is put back, or the last second of counters is written
-        # after it was taken and then overwritten by it.
-        firewall.flush_blocks()
-        db.backup()
     await firewall.close()
-    FiregexTables().reset()
     if params.delete:
         db.delete()
         db.init()
@@ -599,8 +598,6 @@ async def reset(params: ResetRequest):
         # reuses their id.
         for name in os.listdir(CODE_DIR) if os.path.isdir(CODE_DIR) else []:
             os.remove(os.path.join(CODE_DIR, name))
-    else:
-        db.restore()
     try:
         await firewall.init()
     except Exception as e:
@@ -609,6 +606,12 @@ async def reset(params: ResetRequest):
 
 def gen_id() -> str:
     return secrets.token_hex(8)
+
+
+def _update(table: str, key: str, row_id: str, values: dict) -> tuple:
+    """The query, and its values, that write `values` over one row."""
+    columns = ", ".join(f"{column} = ?" for column in values)
+    return (f"UPDATE {table} SET {columns} WHERE {key} = ?;", *values.values(), row_id)
 
 
 def _service_or_404(service_id: str) -> dict:
@@ -639,10 +642,7 @@ def _address_or_404(service_id: str, address_id: str) -> dict:
 
 def load_service(service_id: str):
     """The service and everywhere it is reachable, as the datapath sees it."""
-    from modules.services.models import Address
-
-    row = _service_or_404(service_id)
-    srv = Service.from_dict(row)
+    srv = Service.from_dict(_service_or_404(service_id))
     srv.addresses = [Address.from_dict(a) for a in _addresses(service_id)]
     return srv
 
@@ -660,6 +660,13 @@ def _filter_or_404(service_id: str, filter_id: str) -> dict:
     if not res:
         raise HTTPException(status_code=404, detail="This filter does not exist")
     return res[0]
+
+
+def _pyfilter_or_404(service_id: str, filter_id: str) -> dict:
+    row = _filter_or_404(service_id, filter_id)
+    if row["kind"] != KIND.PYFILTER:
+        raise HTTPException(status_code=400, detail="This filter is not a pyfilter")
+    return row
 
 
 def _regex_or_404(filter_id: str, regex_id: str) -> dict:
@@ -769,22 +776,10 @@ SERVICE_QUERY = """
 """
 
 
-def _address_row(row: dict) -> dict:
-    """One address, as it is stored.
-
-    It used to grow two loopback ports here, because a TLS service was protected on a
-    pair of them rather than on the address itself. Nothing is derived any more: the
-    engine decrypts at the address the world dials.
-    """
-    return dict(row)
-
-
 def _with_addresses(row: dict) -> dict:
     row = dict(row)
     row["status"] = _running_status(row)
-    row["addresses"] = [
-        _address_row(a) for a in _addresses(row["service_id"])
-    ]
+    row["addresses"] = _addresses(row["service_id"])
     row["problem"] = log_for(row["service_id"]).last_problem()
     return row
 
@@ -812,7 +807,7 @@ async def get_services():
 class ApiMemberModel(BaseModel):
     name: str
     doc: str = ""
-    #: True for the few things a filter may assign to — the payload, and nothing else.
+    #: Whether a filter may assign to it. Nothing is writable today.
     writable: bool = False
     signature: str | None = None
 
@@ -862,91 +857,91 @@ async def get_service(service_id: str):
     return _with_addresses(res[0])
 
 
-def _insert_address(service_id: str, proto: str, transport: str, form: AddressForm) -> str:
-    """Add one address, carrying the transport the kernel will match on.
+def _address_row(proto: str, transport: str, form: AddressForm) -> dict:
+    """The row one address of a service becomes, or a 400 saying what in it is wrong.
 
-    Not the service's own protocol: `tls` is TCP on the wire, and an address storing it
-    verbatim would let a TCP service and a TLS one claim one `ip:port` between them.
+    Worked out whole before anything is written or taken back, so that a refusal changes
+    nothing: half way through, it used to leave a service behind with some of its
+    addresses, holding a name nobody could use.
 
-    On an `http` service the address says what is spoken at it, because that service is
-    reached in more than one way at once — `:80` in the clear, `:443` under TLS, a UDP
-    port over HTTP/3. What it says is kept beside the transport the kernel matches: the
-    two are the same answer with the hat on and off.
+    `proto` in the row is what the kernel matches on, not what the service speaks: `tls`
+    is TCP on the wire, and storing it as it is would let a TCP service and a TLS one claim
+    one `ip:port` between them. What is spoken there is kept beside it, as `edge`.
     """
     try:
-        parsed_ip = parse_ip_or_int(form.ip_int)
+        ip_int = parse_ip_or_int(form.ip_int)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     edge = _address_edge(proto, form)
-    target_port = _address_target(transport, form)
-    upstream = _address_upstream(proto, edge, form)
-    proxy_ip = _hijack_ip(transport, parsed_ip, form)
+    proxy_ip, proxy_port = _hijack_endpoint(transport, ip_int, form)
+    return {
+        "ip_int": ip_int,
+        "port": form.port,
+        "proto": L4.l4_of(edge),
+        "edge": edge,
+        "target_port": _address_target(transport, form),
+        "upstream": _address_upstream(proto, edge, form),
+        "proxy_ip": proxy_ip,
+        "proxy_port": proxy_port,
+    }
+
+
+def _insert_address(service_id: str, row: dict) -> tuple[str, tuple]:
+    """The id a new address gets, and the query that writes it."""
     address_id = gen_id()
-    db.query(
-        "INSERT INTO service_addresses (address_id, service_id, ip_int, port, proto, "
-        "edge, target_port, upstream, proxy_ip, proxy_port) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);",
-        address_id,
-        service_id,
-        parsed_ip,
-        form.port,
-        L4.l4_of(edge),
-        edge,
-        target_port,
-        upstream,
-        proxy_ip,
-        _hijack_port(transport, form),
-    )
-    return address_id
+    row = {"address_id": address_id, "service_id": service_id, **row}
+    return address_id, (
+        f"INSERT INTO service_addresses ({', '.join(row)}) "
+        f"VALUES ({', '.join('?' for _ in row)});", *row.values())
 
 
-def _hijack_ip(transport: str, service_ip: str, form: AddressForm) -> str | None:
+def _hijack_endpoint(transport: str, service_ip: str,
+                     form: AddressForm) -> tuple[str | None, int | None]:
     """Where this address's traffic is handed off, stored rather than defaulted later.
 
-    Only the hand-off layer has one; everywhere else it stays NULL, because there is no
-    endpoint and a value would be a setting that does nothing.
+    Only the hand-off layer has one. Everywhere else it stays NULL: a value would be read
+    by nothing and still sit in the partial unique index, able to refuse a real hand-off
+    its endpoint.
 
-    Resolved **here**, at the point the row is written, so that the partial unique index
-    on `(proxy_ip, proxy_port)` can do its job. It could not before: the column was left
-    NULL whenever the operator did not type an address, SQLite counts every NULL as
-    distinct in a UNIQUE index, and the rules then defaulted all of them to the same
-    loopback address — so any number of addresses could sit behind one endpoint, which is
-    the single thing that index was added to forbid. The return rule tells them apart by
-    address and port, so it could not.
+    Resolved **here**, at the point the row is written, so that the index on
+    `(proxy_ip, proxy_port)` can do its job. SQLite counts every NULL as distinct, so an
+    address left for the rules to default was one it could not compare — and any number of
+    them could sit behind one endpoint, which is the single thing the index forbids. The
+    return rule tells them apart by address and port, so it could not.
     """
-    if str(transport) != TRANSPORT.EXTERNAL:
-        return None
-    if form.proxy_ip and str(form.proxy_ip).strip():
+    if transport != TRANSPORT.EXTERNAL:
+        return None, None
+    if not is_ip_parse(service_ip):
+        raise HTTPException(
+            status_code=400,
+            detail="The external transport hands traffic to your own proxy and rewrites the "
+                   "source address on return, which requires a concrete IP address rather "
+                   "than an interface.",
+        )
+    if not form.proxy_port:
+        raise HTTPException(
+            status_code=400,
+            detail="A service handing its traffic to your own proxy needs, for every "
+                   "address, the port that proxy listens on for it",
+        )
+    proxy = (form.proxy_ip or "").strip()
+    if proxy:
         # Checked here, where the row is written: it used to be stored as typed and only
         # parsed when the rules were built, so a mistyped endpoint was a service that
         # would not start, with the reason in its log rather than in this answer.
-        proxy = str(form.proxy_ip).strip()
         if not is_ip_parse(proxy) or _shown(ip_parse(proxy)) != one_address(ip_parse(proxy)):
             raise HTTPException(
                 status_code=400,
                 detail=f"Your proxy's address has to be one IP address, not {proxy!r}",
             )
-        if is_ip_parse(service_ip) and ip_family(proxy) != ip_family(service_ip):
+        if ip_family(proxy) != ip_family(service_ip):
             raise HTTPException(
                 status_code=400,
                 detail="Your proxy's address has to be in the same family as the address "
                        "it stands in for: the rewrite changes the destination and nothing "
                        "else, so an IPv4 packet cannot be sent to an IPv6 proxy.",
             )
-        form.proxy_ip = proxy
-    if not form.proxy_port:
-        return form.proxy_ip or None
-    return hijack_endpoint(form.proxy_ip, service_ip)
-
-
-def _hijack_port(transport: str, form: AddressForm) -> int | None:
-    """The port half of the same endpoint: the hand-off layer's alone.
-
-    Stored for any layer, it was a value read by nothing that still sat in the partial
-    unique index — so a proxy address that happened to carry one could refuse a real
-    hand-off its endpoint.
-    """
-    return form.proxy_port if str(transport) == TRANSPORT.EXTERNAL else None
+    return hijack_endpoint(proxy, service_ip), form.proxy_port
 
 
 def _address_edge(proto: str, form: AddressForm) -> str:
@@ -1131,150 +1126,78 @@ def _check_tls_material(cert: str | None, key: str | None) -> None:
             )
 
 
+def _require_certificate(proto: str, edges, cert: str | None, key: str | None) -> None:
+    """Refuse a service that has something to decrypt and nothing to decrypt it with.
 
-def needs_certificate(proto: str, edges) -> bool:
-    """Whether a service speaking `proto`, reached at addresses spoken as `edges`, has
-    anything to decrypt. The same rule as `Service.needs_certificate`, asked of addresses
-    that are not written yet."""
-    if str(proto) in (L4.TLS, L4.QUIC):
-        return True
-    return str(proto) == L4.HTTP and any(str(e) in (L4.TLS, L4.QUIC) for e in edges)
-
-
-def _has_material(cert: str | None, key: str | None) -> bool:
-    return bool(cert and cert.strip() and key and key.strip())
-
-
-def _missing_material(cert: str | None, key: str | None) -> str:
-    if not (cert and cert.strip()) and not (key and key.strip()):
-        return "a certificate and a private key"
-    return "a certificate" if not (cert and cert.strip()) else "a private key"
-
-
-def _refuse_encrypted_without_certificate(row, edge: str) -> None:
-    """An HTTPS or HTTP/3 address added to, or moved onto, a web service holding no
-    certificate. Refused here rather than at the next start, where the engine would
-    have nothing to decrypt it with."""
-    if str(row["proto"]) != L4.HTTP or str(edge) not in (L4.TLS, L4.QUIC):
-        return
-    if _has_material(row["tls_cert"], row["tls_key"]):
+    Here rather than at the next start, where the engine would refuse to come up for a
+    reason the operator has by then attributed to something else. Asked of what a change
+    *lands on* — the addresses as they will be, the material stored already or handed over
+    with it — so a service holding a certificate is not asked to paste it again.
+    """
+    missing = [what for what, pem in (("a certificate", cert), ("a private key", key))
+               if not (pem and pem.strip())]
+    if not missing or not needs_certificate(proto, edges):
         return
     raise HTTPException(
         status_code=400,
-        detail=f"An {'HTTP/3' if str(edge) == L4.QUIC else 'HTTPS'} address is decrypted "
-               f"here, and this service has no certificate yet. Give it "
-               f"{_missing_material(row['tls_cert'], row['tls_key'])} first.",
+        detail=f"{' and '.join(missing).capitalize()} {'are' if len(missing) > 1 else 'is'} "
+               f"needed: "
+               + ("an HTTPS or HTTP/3 address is decrypted here." if proto == L4.HTTP
+                  else f"a {proto.upper()} service is decrypted here."),
     )
+
+
+def _check_settings(settings: dict) -> None:
+    """Refuse the values of a service's settings that could never mean anything."""
+    for name, known in (("transport", TRANSPORT.ALL), ("proto", L4.ALL)):
+        if name in settings and settings[name] not in known:
+            what = "protocol" if name == "proto" else name
+            raise HTTPException(status_code=400, detail=f"Unknown {what} {settings[name]!r}")
+    if settings.get("max_connections", 0) < 0:
+        raise HTTPException(status_code=400, detail="A limit cannot be negative; 0 means none")
+    if settings.get("first_byte_timeout", 0) < 0:
+        raise HTTPException(status_code=400, detail="A deadline cannot be negative; 0 means none")
+    _check_tls_material(settings.get("tls_cert"), settings.get("tls_key"))
+
 
 @app.post("", response_model=ServiceAddResponse)
 async def add_service(form: ServiceAddForm):
-    if form.transport not in TRANSPORT.ALL:
-        raise HTTPException(status_code=400, detail=f"Unknown transport {form.transport!r}")
-    if form.proto not in L4.ALL:
-        raise HTTPException(status_code=400, detail=f"Unknown protocol {form.proto!r}")
+    settings = form.model_dump(exclude={"addresses"})
+    settings["name"] = refactor_name(form.name)
+    _check_settings(settings)
     if not form.addresses:
         raise HTTPException(
             status_code=400, detail="A service needs at least one address to protect"
         )
-    # Only when something is decrypted: TLS and QUIC always, a web service once one of
-    # its addresses is HTTPS or HTTP/3. A web service answering in the clear alone used to
-    # be refused without one, for a certificate the engine would never have read.
-    if needs_certificate(form.proto, [_address_edge(form.proto, a) for a in form.addresses]):
-        if not _has_material(form.tls_cert, form.tls_key):
-            raise HTTPException(
-                status_code=400,
-                detail=f"{_missing_material(form.tls_cert, form.tls_key).capitalize()} "
-                       f"{'are' if not form.tls_cert and not form.tls_key else 'is'} needed: "
-                       + ("an HTTPS or HTTP/3 address is decrypted here."
-                          if form.proto == L4.HTTP
-                          else f"a {form.proto.upper()} service is decrypted here."),
-            )
-    if form.tls_cert or form.tls_key:
-        _check_tls_material(form.tls_cert, form.tls_key)
-    # Each address answers for itself what the service behind it speaks, and is refused
-    # here rather than at the first start if it cannot. Everything else an address says
-    # is checked in the same breath, and for a second reason: the rows are written after
-    # the service's own, so a refusal arriving then would leave a service behind that
-    # nobody asked for.
-    for address in form.addresses:
-        _address_target(form.transport, address)
-        _address_upstream(form.proto, _address_edge(form.proto, address), address)
+    rows = [_address_row(form.proto, form.transport, address) for address in form.addresses]
+    _require_certificate(form.proto, [row["edge"] for row in rows], form.tls_cert, form.tls_key)
+    service_id = gen_id()
+    service = {"service_id": service_id, "status": STATUS.STOP, **settings}
     # The transport gets a look before the row exists. A chain it could not host is
     # caught later, when there is one; what is caught here is what the *service* makes
     # impossible on its own — a protocol this layer cannot carry — and it is worth
     # catching now, because the alternative is a row that is created happily and then
     # refuses to start every time, with the reason arriving one action too late.
     try:
-        transports.build_class(form.transport).check(
-            Service.from_dict({
-                "service_id": "", "name": form.name, "status": STATUS.STOP,
-                "proto": form.proto, "transport": form.transport,
-                "fail_open": form.fail_open,
-            }),
-            [],
-        )
+        transports.build_class(form.transport).check(Service.from_dict(service), [])
     except UnsupportedChain as e:
         raise HTTPException(status_code=400, detail=str(e))
-    if form.transport == TRANSPORT.EXTERNAL and any(not a.proxy_port for a in form.addresses):
-        raise HTTPException(
-            status_code=400,
-            detail="A service handing its traffic to your own proxy needs that proxy's "
-                   "port for every address",
-        )
-    if form.transport == TRANSPORT.EXTERNAL and any(not is_ip_parse(a.ip_int) for a in form.addresses):
-        raise HTTPException(
-            status_code=400,
-            detail="The external transport hands traffic to your own proxy and rewrites the "
-                   "source address on return, which requires a concrete IP address rather than an interface.",
-        )
-    # What the rows will hold, worked out before the first one is written: the addresses
-    # go in after the service, so a refusal half way through left the service and the
-    # addresses before it behind — holding the name, unknown to the running firewall.
-    for address in form.addresses:
-        try:
-            _hijack_ip(form.transport, parse_ip_or_int(address.ip_int), address)
-        except ValueError as e:
-            raise HTTPException(status_code=400, detail=str(e))
-    service_id = gen_id()
     try:
-        db.query(
-            "INSERT INTO services (service_id, name, status, proto, transport, "
-            "fail_open, max_connections, over_limit_forwards, first_byte_timeout, "
-            "tls_cert, tls_key) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);",
-            service_id,
-            refactor_name(form.name),
-            STATUS.STOP,
-            form.proto,
-            form.transport,
-            form.fail_open,
-            max(0, form.max_connections),
-            form.over_limit_forwards,
-            max(0, form.first_byte_timeout),
-            form.tls_cert,
-            form.tls_key,
-        )
-    except sqlite3.IntegrityError as e:
-        # The name is the only thing an operator can collide with by accident, so it is
-        # the answer worth giving — but it is not the only constraint on this row, and
-        # answering "the name exists" to a CHECK that failed sends whoever reads it
-        # looking for a service that is not there. Ask the exception which it was.
-        if "name" not in str(e):
-            return {"status": f"The service was refused by the database: {e}"}
-        return {"status": "A service with this name already exists"}
-    try:
-        for address in form.addresses:
-            _insert_address(service_id, form.proto, form.transport, address)
-    except BaseException as e:
         # All of it or none: a service that came up on half the addresses the operator
-        # listed is one they would believe is protecting the other half. Whatever the
-        # reason — a refusal from a check on the way in used to leave the service and its
-        # first addresses behind, holding the name and unknown to the running firewall.
-        db.query("DELETE FROM service_addresses WHERE service_id = ?;", service_id)
-        db.query("DELETE FROM services WHERE service_id = ?;", service_id)
-        if isinstance(e, sqlite3.IntegrityError):
+        # listed is one they would believe is protecting the other half.
+        db.queries([
+            (f"INSERT INTO services ({', '.join(service)}) "
+             f"VALUES ({', '.join('?' for _ in service)});", *service.values()),
+            *(_insert_address(service_id, row)[1] for row in rows),
+        ])
+    except sqlite3.IntegrityError as e:
+        # Told apart by the exception: answering "the name exists" to anything else sends
+        # whoever reads it looking for a service that is not there.
+        if "services.name" in str(e):
+            return {"status": "A service with this name already exists"}
+        if "service_addresses" in str(e) or "unique_hijack_target" in str(e):
             return {"status": _address_taken(e)}
-        raise
+        return {"status": f"The service was refused by the database: {e}"}
     await firewall.reload()
     await refresh_frontend()
     return {"status": "ok", "service_id": service_id}
@@ -1357,56 +1280,10 @@ async def edit_service(service_id: str, form: ServiceSettingsForm):
     instead of being left stopped on the definition that failed.
     """
     row = _service_or_404(service_id)
-    fields = {}
-    if form.name is not None:
-        fields["name"] = refactor_name(form.name)
-    if form.proto is not None:
-        if form.proto not in L4.ALL:
-            raise HTTPException(status_code=400, detail=f"Unknown protocol {form.proto!r}")
-        fields["proto"] = form.proto
-    if form.transport is not None:
-        if form.transport not in TRANSPORT.ALL:
-            raise HTTPException(status_code=400, detail=f"Unknown transport {form.transport!r}")
-        fields["transport"] = form.transport
-    if form.fail_open is not None:
-        fields["fail_open"] = form.fail_open
-    if form.max_connections is not None:
-        if form.max_connections < 0:
-            raise HTTPException(status_code=400, detail="A limit cannot be negative; 0 means none")
-        fields["max_connections"] = form.max_connections
-    if form.over_limit_forwards is not None:
-        fields["over_limit_forwards"] = form.over_limit_forwards
-    if form.first_byte_timeout is not None:
-        if form.first_byte_timeout < 0:
-            raise HTTPException(status_code=400, detail="A deadline cannot be negative; 0 means none")
-        fields["first_byte_timeout"] = form.first_byte_timeout
-    _check_tls_material(form.tls_cert, form.tls_key)
-    # What has to hold is the state this edit *lands on*, not what it carries: turning
-    # TLS on for a service that has never been given a certificate is a valid-looking
-    # request whose only symptom is the engine refusing to start later, on a restart the
-    # operator has by then attributed to something else. So the stored material counts
-    # towards it, and a service already holding a certificate can be switched on without
-    # pasting it again.
-    lands_on = form.proto if form.proto is not None else row["proto"]
-    edges_after = [_address_under(a, lands_on)["edge"] for a in _addresses(service_id)]
-    if needs_certificate(lands_on, edges_after):
-        cert = form.tls_cert if form.tls_cert is not None else row["tls_cert"]
-        key = form.tls_key if form.tls_key is not None else row["tls_key"]
-        if not _has_material(cert, key):
-            missing = _missing_material(cert, key)
-            raise HTTPException(
-                status_code=400,
-                detail=(f"This service has an HTTPS or HTTP/3 address, which is decrypted here, so it needs "
-                        if str(lands_on) == L4.HTTP else
-                        f"This service terminates {str(lands_on).upper()}, so it needs ")
-                       + f"{missing}. Give it one here — the engine would refuse to start "
-                       f"without it, and the service would fail on its next start rather "
-                       f"than now.",
-            )
-    if form.tls_cert is not None:
-        fields["tls_cert"] = form.tls_cert
-    if form.tls_key is not None:
-        fields["tls_key"] = form.tls_key
+    fields = form.model_dump(exclude_none=True)
+    if "name" in fields:
+        fields["name"] = refactor_name(fields["name"])
+    _check_settings(fields)
     # Only what actually changes. The form sends every setting on every save, and a field
     # that already holds the value it is sent is not an edit: counted as one, opening the
     # dialog and saving it untouched restarted a running service and dropped every
@@ -1415,10 +1292,12 @@ async def edit_service(service_id: str, form: ServiceSettingsForm):
     if not fields:
         return {"status": "ok"}
 
-    proto = str(fields.get("proto", row["proto"]))
-    transport = str(fields.get("transport", row["transport"]))
+    becomes = {**row, **fields}
+    proto, transport = becomes["proto"], becomes["transport"]
     old_addresses = _addresses(service_id)
     new_addresses = [_address_under(address, proto) for address in old_addresses]
+    _require_certificate(proto, [address["edge"] for address in new_addresses],
+                         becomes["tls_cert"], becomes["tls_key"])
     if transport != TRANSPORT.EXTERNAL:
         # The endpoint of the operator's own proxy is the hand-off layer's alone. Left
         # on the rows it is read by nothing and still sits in the unique index, refusing
@@ -1444,9 +1323,8 @@ async def edit_service(service_id: str, form: ServiceSettingsForm):
     # an address still lacks on the new layer — the port of the operator's own proxy, say
     # — is filled in on the address afterwards, and a start says so if it is not.
     manager = firewall.get(service_id)
-    candidate = Service.from_dict({**row, **fields})
     try:
-        transports.build_class(transport).check(candidate, manager.chain())
+        transports.build_class(transport).check(Service.from_dict(becomes), manager.chain())
     except UnsupportedChain as e:
         raise HTTPException(status_code=400, detail=str(e))
     if proto == L4.UDP:
@@ -1462,19 +1340,13 @@ async def edit_service(service_id: str, form: ServiceSettingsForm):
             )
 
     def rewrite(values: dict, addresses: list[dict]) -> list[tuple]:
-        queries = [(
-            f"UPDATE services SET {', '.join(f'{k} = ?' for k in values)} WHERE service_id = ?;",
-            *values.values(),
-            service_id,
-        )]
-        for address in addresses:
-            queries.append((
-                "UPDATE service_addresses SET proto = ?, edge = ?, upstream = ?, "
-                "proxy_ip = ?, proxy_port = ? WHERE address_id = ?;",
-                address["proto"], address["edge"], address["upstream"],
-                address["proxy_ip"], address["proxy_port"], address["address_id"],
-            ))
-        return queries
+        moved = ("proto", "edge", "upstream", "proxy_ip", "proxy_port")
+        return [
+            _update("services", "service_id", service_id, values),
+            *(_update("service_addresses", "address_id", address["address_id"],
+                      {column: address[column] for column in moved})
+              for address in addresses),
+        ]
 
     # All of it or none: a protocol change that collided with another service's address
     # used to leave the service rewritten and its addresses as they were.
@@ -1495,20 +1367,15 @@ async def edit_service(service_id: str, form: ServiceSettingsForm):
         await refresh_frontend()
         return {"status": "ok"}
 
-    was_active = manager.active
     try:
-        await manager.refresh(load_service(service_id))
+        # A definition that will not start has the old one put back, and the service with it.
+        # It used to be left stopped on the definition that failed, with a 500, by a key its
+        # engine would not sign with.
+        await manager.refresh(
+            load_service(service_id),
+            lambda: db.queries(rewrite({k: row[k] for k in fields}, old_addresses)),
+        )
     except Exception as e:
-        # The new definition would not start. Put the old one back, and the service with
-        # it, rather than leaving it stopped on the definition that failed — which is what
-        # happened, with a 500, to a service handed a key its engine would not sign with.
-        db.queries(rewrite({k: row[k] for k in fields}, old_addresses))
-        manager.srv = load_service(service_id)
-        if was_active:
-            try:
-                await manager.enable()
-            except Exception:
-                traceback.print_exc()
         raise HTTPException(
             status_code=400 if isinstance(e, UnsupportedChain) else 500,
             detail=f"The service would not start with that, so nothing was changed: {e}",
@@ -1523,39 +1390,26 @@ async def edit_service(service_id: str, form: ServiceSettingsForm):
 @app.get("/{service_id}/addresses", response_model=list[AddressModel])
 async def get_addresses(service_id: str):
     _service_or_404(service_id)
-    return [_address_row(a) for a in _addresses(service_id)]
+    return _addresses(service_id)
 
 
-@app.post("/{service_id}/addresses", response_model=StatusMessageModel)
+@app.post("/{service_id}/addresses", response_model=AddressAddResponse)
 async def add_address(service_id: str, form: AddressForm):
     """Protect one more address with this service's existing chain.
 
     Not a restart: the datapath is already running and already enforcing the chain, so
     this installs the rules that point the new address at it. The connections on the
-    other addresses are untouched. The one exception is a proxy service gaining its
-    first IPv6 address, because the listener has to be reopened in a family that can
-    accept it — the manager says so and rebuilds.
+    other addresses are untouched.
     """
-    row = _service_or_404(service_id)
-    if row["transport"] == TRANSPORT.EXTERNAL and not form.proxy_port:
-        raise HTTPException(
-            status_code=400,
-            detail="This service hands its traffic to your own proxy, so the new "
-                   "address needs the port that proxy listens on for it",
-        )
-    if row["transport"] == TRANSPORT.EXTERNAL and not is_ip_parse(form.ip_int):
-        raise HTTPException(
-            status_code=400,
-            detail="The external transport hands traffic to your own proxy and rewrites the "
-                   "source address on return, which requires a concrete IP address rather than an interface.",
-        )
-    # Before the row exists: what the address says has to mean something on this service.
-    _address_upstream(row["proto"], _address_edge(row["proto"], form), form)
-    _refuse_encrypted_without_certificate(row, _address_edge(row["proto"], form))
+    service = _service_or_404(service_id)
+    row = _address_row(service["proto"], service["transport"], form)
+    _require_certificate(service["proto"], [row["edge"]], service["tls_cert"], service["tls_key"])
+    address_id, insert = _insert_address(service_id, row)
     try:
-        address_id = _insert_address(service_id, row["proto"], row["transport"], form)
+        db.query(*insert)
     except sqlite3.IntegrityError as e:
         raise HTTPException(status_code=400, detail=_address_taken(e))
+
     @_once
     def undo():
         # The row *and* the manager's copy of it: the manager re-read the list on its
@@ -1573,7 +1427,7 @@ async def add_address(service_id: str, form: AddressForm):
         undo()
         raise HTTPException(status_code=500, detail=str(e))
     await refresh_frontend()
-    return {"status": "ok"}
+    return {"status": "ok", "address_id": address_id}
 
 
 @app.put("/{service_id}/addresses/{address_id}", response_model=StatusMessageModel)
@@ -1590,95 +1444,53 @@ async def edit_address(service_id: str, address_id: str, form: AddressForm):
     Only this address stops being steered while that happens; the rest of the service
     keeps its connections. A refusal puts the row back exactly as it was.
     """
-    row = _service_or_404(service_id)
+    service = _service_or_404(service_id)
     was = _address_or_404(service_id, address_id)
-    if row["transport"] == TRANSPORT.EXTERNAL and not form.proxy_port:
-        raise HTTPException(
-            status_code=400,
-            detail="This service hands its traffic to your own proxy, so every address "
-                   "needs the port that proxy listens on for it",
-        )
-    if row["transport"] == TRANSPORT.EXTERNAL and not is_ip_parse(form.ip_int):
-        raise HTTPException(
-            status_code=400,
-            detail="The external transport hands traffic to your own proxy and rewrites the "
-                   "source address on return, which requires a concrete IP address rather than an interface.",
-        )
 
     # A field the caller did not mention keeps what the row already had. This is the
     # endpoint that *moves* an address as well as the one that changes what it says, and
     # a move sending only an address and a port would otherwise quietly unpublish it.
     # Taking one off is a value, not an absence: `0` for the port, `same` for the
     # upstream — which is what the interface sends when it is emptied.
-    upstream_mentioned = form.upstream is not None
     if form.edge is None:
         form.edge = was["edge"]
     if form.target_port is None:
         form.target_port = was["target_port"]
-    if form.upstream is None:
+    if form.upstream is None and upstream_applies(service["proto"], form.edge):
+        # Moved to the clear without a word about the upstream, the address keeps none:
+        # what the row had was an answer for a decrypted leg it no longer has.
         form.upstream = was["upstream"]
 
-    # Everything the row says is worked out *before* the old rules come back, so a
-    # refusal leaves an address that is still steered exactly as it was.
-    edge = _address_edge(row["proto"], form)
-    _refuse_encrypted_without_certificate(row, edge)
-    if not upstream_mentioned and not upstream_applies(row["proto"], edge):
-        # Moved to the clear without a word about the upstream: what the row had was an
-        # answer for the decrypted leg this address no longer has, and keeping it would
-        # refuse the very edit that made it meaningless.
-        form.upstream = UPSTREAM.SAME
-    target_port = _address_target(row["transport"], form)
-    upstream = _address_upstream(row["proto"], edge, form)
+    # Worked out *before* the old rules come back, so a refusal leaves an address that is
+    # still steered exactly as it was.
+    becomes = _address_row(service["proto"], service["transport"], form)
+    _require_certificate(service["proto"], [becomes["edge"]],
+                         service["tls_cert"], service["tls_key"])
 
-    def write(ip_int, port, proto, edge, target_port, upstream, proxy_ip, proxy_port):
-        db.query(
-            "UPDATE service_addresses SET ip_int = ?, port = ?, proto = ?, edge = ?, "
-            "target_port = ?, upstream = ?, proxy_ip = ?, proxy_port = ? "
-            "WHERE address_id = ?;",
-            ip_int, port, proto, edge, target_port, upstream, proxy_ip, proxy_port,
-            address_id,
-        )
+    def write(values: dict):
+        db.query(*_update("service_addresses", "address_id", address_id,
+                          {column: values[column] for column in becomes}))
 
-    async def restore():
-        """Put the address back exactly as it was, and steer it again.
-
-        Best effort by design: the edit has already taken the old rules back, so the
-        alternative to trying is an address left unprotected because the *new* one was
-        impossible. A failure here is reported by the exception that caused it.
-        """
-        write(was["ip_int"], was["port"], was["proto"], was["edge"],
-              was["target_port"], was["upstream"], was["proxy_ip"], was["proxy_port"])
-        try:
-            await firewall.get(service_id).address_added(address_id)
-        except Exception:
-            pass
-
-    try:
-        parsed_ip = parse_ip_or_int(form.ip_int)
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
-
-    proxy_ip = _hijack_ip(row["transport"], parsed_ip, form)
     manager = firewall.get(service_id)
     await manager.address_removed(address_id)
     try:
-        write(parsed_ip, form.port, L4.l4_of(edge), edge, target_port, upstream,
-              proxy_ip, _hijack_port(row["transport"], form))
-    except sqlite3.IntegrityError as e:
-        await restore()
-        raise HTTPException(status_code=400, detail=_address_taken(e))
-    try:
+        write(becomes)
         # A rebuild failing on the new address stops the service before it finds out;
         # the manager puts the old row back and starts it again on that.
-        await manager.address_added(address_id, lambda: write(
-            was["ip_int"], was["port"], was["proto"], was["edge"], was["target_port"],
-            was["upstream"], was["proxy_ip"], was["proxy_port"]))
-    except UnsupportedChain as e:
-        await restore()
-        raise HTTPException(status_code=400, detail=str(e))
+        await manager.address_added(address_id, lambda: write(was))
     except Exception as e:
-        await restore()
-        raise HTTPException(status_code=500, detail=str(e))
+        # The address exactly as it was, and steered again: its old rules are gone already.
+        write(was)
+        try:
+            await manager.address_added(address_id)
+        except Exception as again:
+            manager.log.add(LEVEL.ERROR, f"{_shown(was['ip_int'])}:{was['port']} is no longer "
+                                         f"protected: the change to it was refused, and it "
+                                         f"could not be put back: {again}")
+        if isinstance(e, sqlite3.IntegrityError):
+            raise HTTPException(status_code=400, detail=_address_taken(e))
+        raise HTTPException(status_code=400 if isinstance(e, UnsupportedChain) else 500,
+                            detail=str(e))
     await refresh_frontend()
     return {"status": "ok"}
 
@@ -1719,7 +1531,7 @@ async def delete_service(service_id: str):
 async def start_service(service_id: str):
     _service_or_404(service_id)
     try:
-        await firewall.get(service_id).next(STATUS.ACTIVE)
+        await firewall.get(service_id).enable()
     except UnsupportedChain as e:
         raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
@@ -1732,7 +1544,7 @@ async def start_service(service_id: str):
 @app.post("/{service_id}/stop", response_model=StatusMessageModel)
 async def stop_service(service_id: str):
     _service_or_404(service_id)
-    await firewall.get(service_id).next(STATUS.STOP)
+    await firewall.get(service_id).disable()
     await refresh_frontend()
     return {"status": "ok"}
 
@@ -1794,27 +1606,15 @@ async def add_filter(service_id: str, form: FilterAddForm):
 @app.put("/{service_id}/filters/{filter_id}", response_model=StatusMessageModel)
 async def edit_filter(service_id: str, filter_id: str, form: FilterEditForm):
     was = _filter_or_404(service_id, filter_id)
-    fields = {}
-    if form.name is not None:
-        fields["name"] = refactor_name(form.name)
-    if form.active is not None:
-        fields["active"] = form.active
-    if fields:
-        db.query(
-            f"UPDATE filters SET {', '.join(f'{k} = ?' for k in fields)} WHERE filter_id = ?;",
-            *fields.values(),
-            filter_id,
-        )
-
-        def undo():
-            db.query(
-                f"UPDATE filters SET {', '.join(f'{k} = ?' for k in fields)} WHERE filter_id = ?;",
-                *[was[k] for k in fields],
-                filter_id,
-            )
-
-        await _apply_chain(service_id, undo)
-        await refresh_frontend()
+    fields = form.model_dump(exclude_none=True)
+    if "name" in fields:
+        fields["name"] = refactor_name(fields["name"])
+    if not fields:
+        return {"status": "ok"}
+    db.query(*_update("filters", "filter_id", filter_id, fields))
+    await _apply_chain(service_id, lambda: db.query(
+        *_update("filters", "filter_id", filter_id, {k: was[k] for k in fields})))
+    await refresh_frontend()
     return {"status": "ok"}
 
 
@@ -1830,37 +1630,26 @@ async def delete_filter(service_id: str, filter_id: str):
     clear_code(filter_id)
     # Positions must stay contiguous: a gap is invisible until something orders by
     # position and gets a different answer than the operator saw.
-    _renumber(service_id)
+    _renumber(_chain_order(service_id))
     await _apply_chain(service_id)
     await refresh_frontend()
     return {"status": "ok"}
 
 
-def _renumber_to(order: list[str]):
+def _chain_order(service_id: str) -> list[str]:
+    return [row["filter_id"] for row in db.query(
+        "SELECT filter_id FROM filters WHERE service_id = ? ORDER BY position ASC;", service_id
+    )]
+
+
+def _renumber(order: list[str]):
     """Write an explicit order. Two passes because `position` is unique per service:
     writing the final numbers directly would collide with the ones not yet moved."""
-    for offset, filter_id in enumerate(order):
-        db.query("UPDATE filters SET position = ? WHERE filter_id = ?;", -1000 - offset, filter_id)
-    for position, filter_id in enumerate(order):
-        db.query("UPDATE filters SET position = ? WHERE filter_id = ?;", position, filter_id)
-
-
-def _renumber(service_id: str):
-    rows = db.query(
-        "SELECT filter_id FROM filters WHERE service_id = ? ORDER BY position ASC;", service_id
-    )
-    # Out of the way first: `position` is unique per service, so writing the final
-    # numbers directly would collide with the ones not yet moved.
-    for offset, row in enumerate(rows):
-        db.query(
-            "UPDATE filters SET position = ? WHERE filter_id = ?;",
-            -1000 - offset,
-            row["filter_id"],
-        )
-    for position, row in enumerate(rows):
-        db.query(
-            "UPDATE filters SET position = ? WHERE filter_id = ?;", position, row["filter_id"]
-        )
+    db.queries([
+        ("UPDATE filters SET position = ? WHERE filter_id = ?;", start + offset, filter_id)
+        for start in (-1000 - len(order), 0)
+        for offset, filter_id in enumerate(order)
+    ])
 
 
 @app.post("/{service_id}/filters/order", response_model=StatusMessageModel)
@@ -1872,27 +1661,14 @@ async def reorder_filters(service_id: str, form: ReorderForm):
     produce an order neither of them asked for.
     """
     _service_or_404(service_id)
-    existing = [
-        r["filter_id"]
-        for r in db.query("SELECT filter_id FROM filters WHERE service_id = ?;", service_id)
-    ]
-    if sorted(existing) != sorted(form.filters):
+    previous = _chain_order(service_id)
+    if sorted(previous) != sorted(form.filters):
         raise HTTPException(
             status_code=400,
             detail="The order must list exactly the filters this service has",
         )
-    previous = {
-        r["filter_id"]: r["position"]
-        for r in db.query(
-            "SELECT filter_id, position FROM filters WHERE service_id = ?;", service_id
-        )
-    }
-    _renumber_to(form.filters)
-
-    def undo():
-        _renumber_to(sorted(previous, key=lambda fid: previous[fid]))
-
-    await _apply_chain(service_id, undo)
+    _renumber(form.filters)
+    await _apply_chain(service_id, lambda: _renumber(previous))
     await refresh_frontend()
     return {"status": "ok"}
 
@@ -1930,18 +1706,14 @@ async def check_filter_code(service_id: str, filter_id: str, form: CodeForm):
     of the request, and the editor wants a position to put a marker on rather than a
     string to print.
     """
-    row = _filter_or_404(service_id, filter_id)
-    if row["kind"] != KIND.PYFILTER:
-        raise HTTPException(status_code=400, detail="This filter is not a pyfilter")
+    _pyfilter_or_404(service_id, filter_id)
     return await validate_code(form.code)
 
 
 @app.get("/{service_id}/filters/{filter_id}/code", response_class=PlainTextResponse)
 async def get_filter_code(service_id: str, filter_id: str):
     """The user's Python. Plain text, not JSON: it is a file, not a value."""
-    row = _filter_or_404(service_id, filter_id)
-    if row["kind"] != KIND.PYFILTER:
-        raise HTTPException(status_code=400, detail="This filter is not a pyfilter")
+    _pyfilter_or_404(service_id, filter_id)
     return read_code(filter_id)
 
 
@@ -1958,9 +1730,7 @@ async def set_filter_code(service_id: str, filter_id: str, form: CodeForm):
     A file whose filters want two *different* application protocols is refused, naming
     both: a connection is only ever one of them.
     """
-    row = _filter_or_404(service_id, filter_id)
-    if row["kind"] != KIND.PYFILTER:
-        raise HTTPException(status_code=400, detail="This filter is not a pyfilter")
+    row = _pyfilter_or_404(service_id, filter_id)
     # Refused here, with the reason and the line, rather than by the datapath a moment
     # later with "the filter code did not load: worker exited" — which is true, useless,
     # and leaves the operator reading a traceback out of the service log.
@@ -2153,9 +1923,7 @@ def describe_error(error: dict) -> str:
 @app.get("/{service_id}/filters/{filter_id}/functions", response_model=list[PyFunctionModel])
 async def get_functions(service_id: str, filter_id: str):
     """Every `@pyfilter` the code defines, and whether it is switched on."""
-    row = _filter_or_404(service_id, filter_id)
-    if row["kind"] != KIND.PYFILTER:
-        raise HTTPException(status_code=400, detail="This filter is not a pyfilter")
+    _pyfilter_or_404(service_id, filter_id)
     return db.query(
         "SELECT filter_id, name, active, blocked FROM pyfilters "
         "WHERE filter_id = ? ORDER BY position ASC, name ASC;",
@@ -2173,9 +1941,7 @@ async def edit_function(service_id: str, filter_id: str, name: str, form: PyFunc
     is exactly what decides whether a function is ever called. Deleting the code to stop
     consulting it, and pasting it back to resume, is the thing this exists to avoid.
     """
-    row = _filter_or_404(service_id, filter_id)
-    if row["kind"] != KIND.PYFILTER:
-        raise HTTPException(status_code=400, detail="This filter is not a pyfilter")
+    _pyfilter_or_404(service_id, filter_id)
     found = db.query(
         "SELECT active FROM pyfilters WHERE filter_id = ? AND name = ?;", filter_id, name
     )
@@ -2231,7 +1997,15 @@ def _decoded_pattern(encoded: str) -> str:
             detail="A pattern cannot be empty: an empty one matches every byte of every "
                    "connection, so the service would refuse all of its traffic.",
         )
-    return raw.decode(errors="replace")
+    # A byte that is not UTF-8 is written the way a pattern can say it. Replaced with
+    # U+FFFD, a pattern pasted as raw bytes was checked as one thing, run as another on one
+    # layer and as a third on the other.
+    return raw.decode(errors="backslashreplace")
+
+
+def _encoded_pattern(pattern: str) -> str:
+    """What the database holds: the text that was checked, and that every engine is sent."""
+    return base64.b64encode(pattern.encode()).decode()
 
 
 @app.post("/{service_id}/filters/{filter_id}/regexes", response_model=StatusMessageModel)
@@ -2255,7 +2029,7 @@ async def add_regex(service_id: str, filter_id: str, form: RegexAddForm):
             "VALUES (?, ?, ?, ?, ?, ?);",
             regex_id,
             filter_id,
-            form.regex,
+            _encoded_pattern(pattern),
             form.mode,
             form.case_sensitive,
             form.active,
@@ -2282,50 +2056,36 @@ async def edit_regex(service_id: str, filter_id: str, regex_id: str, form: Regex
     _filter_or_404(service_id, filter_id)
     was = _regex_or_404(filter_id, regex_id)
 
-    fields: dict = {}
-    if form.active is not None:
-        fields["active"] = form.active
-    if form.mode is not None:
-        if form.mode not in MODE.ALL:
-            raise HTTPException(status_code=400, detail=f"Unknown mode {form.mode!r}")
-        fields["mode"] = form.mode
-    if form.case_sensitive is not None:
-        fields["case_sensitive"] = form.case_sensitive
-    if form.regex is not None:
-        fields["regex"] = form.regex
+    fields = form.model_dump(exclude_none=True, exclude={"regex"})
+    if fields.get("mode", MODE.BOTH) not in MODE.ALL:
+        raise HTTPException(status_code=400, detail=f"Unknown mode {form.mode!r}")
+    had = _decoded_pattern(was["regex"])
+    pattern = had if form.regex is None else _decoded_pattern(form.regex)
+    if pattern != had:
+        fields["regex"] = _encoded_pattern(pattern)
 
     if not fields:
         return {"status": "ok"}
 
     # Whatever the row will hold once this is applied, checked as a whole rather than
     # field by field: what the engine has to accept is the resulting pattern.
-    pattern = _decoded_pattern(fields.get("regex", was["regex"]))
     ok, why = await check_pattern(pattern, fields.get("case_sensitive", was["case_sensitive"]))
     if not ok:
         raise HTTPException(status_code=400, detail=f"Invalid pattern: {why}")
 
-    changed_matcher = "regex" in fields and fields["regex"] != was["regex"]
+    changed_matcher = "regex" in fields
     if changed_matcher:
         fields["blocked"] = 0
 
     try:
-        db.query(
-            f"UPDATE regexes SET {', '.join(f'{k} = ?' for k in fields)} WHERE regex_id = ?;",
-            *fields.values(),
-            regex_id,
-        )
+        db.query(*_update("regexes", "regex_id", regex_id, fields))
     except sqlite3.IntegrityError:
         raise HTTPException(
             status_code=400, detail="This filter already holds that exact pattern"
         )
-    def undo():
-        db.query(
-            f"UPDATE regexes SET {', '.join(f'{k} = ?' for k in fields)} WHERE regex_id = ?;",
-            *[was[k] for k in fields],
-            regex_id,
-        )
 
-    await _apply_chain(service_id, undo)
+    await _apply_chain(service_id, lambda: db.query(
+        *_update("regexes", "regex_id", regex_id, {k: was[k] for k in fields})))
     # After the chain has accepted it, and not before: a refusal has to leave the rule
     # exactly as it was, and history moved ahead of the verdict could not be put back.
     if changed_matcher:
@@ -2425,7 +2185,7 @@ async def get_stats(
         row["blocked"] = counted.get(row["id"], 0)
         # The pattern is stored base64 because it is bytes; a chart legend wants text.
         try:
-            row["name"] = base64.b64decode(row["name"]).decode(errors="replace")
+            row["name"] = base64.b64decode(row["name"]).decode(errors="backslashreplace")
         except (binascii.Error, ValueError):
             pass
 
@@ -2464,12 +2224,7 @@ async def get_stats(
         })
 
     named = {row["id"]: row["name"] for row in filters}
-    manager = None
-    try:
-        manager = firewall.get(service_id)
-    except Exception:
-        pass
-    traffic = manager.traffic() if manager else {}
+    traffic = firewall.get(service_id).traffic()
     seen, refused = traffic.get("connections"), traffic.get("connections_refused")
     return {
         "filters": with_share(filters),
@@ -2545,10 +2300,8 @@ async def check_pattern(pattern: str, case_sensitive: bool = True) -> tuple[bool
     """Would the engine accept this pattern?
 
     Asked of the engine that will run it rather than of a stand-in, and compiled for
-    stream matching, which is the only mode anything runs in now: a pattern blocks, and
-    blocking follows the stream across chunk boundaries. This used to take the action
-    too, because rewriting compiled in block mode and the two do not accept quite the
-    same patterns.
+    stream matching, which is the only mode anything runs in: a pattern blocks, and
+    blocking follows the stream across chunk boundaries.
 
     `case_sensitive` is coerced rather than trusted: a caller checking a pattern it just
     read back from the database hands over SQLite's 1, and the engine's request format

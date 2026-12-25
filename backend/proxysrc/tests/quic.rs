@@ -400,3 +400,48 @@ async fn a_datagram_flow_keeps_its_filter_state() {
         "a needle split across two datagrams went through"
     );
 }
+
+/// What a service said before it closed its connection still reaches the client.
+///
+/// The relay closed the client's connection the moment the service's ended, and closing a
+/// QUIC connection throws away whatever has not been acknowledged on it: a service that
+/// sends its last message, sees it acknowledged and leaves had it cut short.
+#[tokio::test]
+async fn the_last_words_of_a_service_are_delivered() {
+    const LENGTH: usize = 512 * 1024;
+    let (cert, key) = self_signed();
+    let mut config = (*tls::server_config(&cert, &key).unwrap()).clone();
+    config.alpn_protocols = alpn(&["fgex-raw"]);
+    let endpoint = quinn::Endpoint::server(
+        quinn::ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(config).unwrap())),
+        "127.0.0.1:0".parse().unwrap(),
+    )
+    .unwrap();
+    let upstream = endpoint.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Some(incoming) = endpoint.accept().await {
+            tokio::spawn(async move {
+                let connection = incoming.await.unwrap();
+                let (mut send, _recv) = connection.accept_bi().await.unwrap();
+                send.write_all(&vec![b'x'; LENGTH]).await.unwrap();
+                send.finish().unwrap();
+                let _ = send.stopped().await;
+                connection.close(0u32.into(), b"said everything");
+            });
+        }
+    });
+    let addr = spawn_relay(upstream, "block:ZZ-NO-SUCH-BYTES-ZZ").await;
+
+    let mut config = tls::quic_client_config().unwrap();
+    config.alpn_protocols = alpn(&["fgex-raw"]);
+    let mut endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+    endpoint.set_default_client_config(quinn::ClientConfig::new(Arc::new(
+        QuicClientConfig::try_from(config).unwrap(),
+    )));
+    let connection = endpoint.connect(addr, "localhost").unwrap().await.unwrap();
+    let (mut send, mut recv) = connection.open_bi().await.unwrap();
+    send.write_all(b"go on").await.unwrap();
+    send.finish().unwrap();
+    let got = recv.read_to_end(2 * LENGTH).await.expect("the service was cut off mid-sentence");
+    assert_eq!(got.len(), LENGTH);
+}
